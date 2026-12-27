@@ -1078,22 +1078,17 @@ class ClassicCity:
     def _bulldoze(self, x: int, y: int) -> ToolResult:
         value = self.tile(x, y)
         tile_id = self.tile_id(value)
-        # C++ bulldozerTool: checkSize for ZONEBIT tiles, checkBigZone
-        # for footprint tiles of large buildings without ZONEBIT.
+        # A working building is found by its zone centre; one that lost its centre
+        # by the pieces left around the tile. Anything smaller is a loose piece.
         size = 0
         center_x, center_y = x, y
-        if value & ZONE_BIT:
-            size = self._zone_size(tile_id, value)
-        if not size:
-            big_zone = self._check_big_zone(tile_id)
-            if big_zone is not None:
-                size, delta_h, delta_v = big_zone
-                center_x = x + delta_h
-                center_y = y + delta_v
-        if not size:
-            implicit = self._find_implicit_center(x, y)
-            if implicit is not None:
-                center_x, center_y, size = implicit
+        is_building = self._is_building_tile(tile_id)
+        if value & ZONE_BIT or is_building:
+            found = self._find_zone_owner(x, y)
+            if found is None and is_building:
+                found = self._find_implicit_center(x, y)
+            if found is not None:
+                center_x, center_y, size = found
         cost = TOOL_SPECS[CityTool.BULLDOZER].cost
         if self.funds < cost:
             return ToolResult(False, "Not enough funds.")
@@ -1117,6 +1112,11 @@ class ClassicCity:
                 self.grid[y][x] = RIVER
             else:
                 self.grid[y][x] = DIRT
+        elif is_building:
+            # Loose piece of a building that is gone. C refuses it (no BULLBIT), which
+            # leaves it on the map for ever; here it is cleared like any other tile.
+            self._infrastructure_underlay.pop((x, y), None)
+            self.grid[y][x] = DIRT
         else:
             return ToolResult(False, "That tile cannot be bulldozed.")
 
@@ -1738,25 +1738,29 @@ class ClassicCity:
             return INDUSTRIAL_DEVELOPED, 7
         return None
 
-    # checkBigZone table from tool.cpp: tiles of large-building footprints
-    # that do not carry ZONEBIT still identify the whole building.
-    _BIG_ZONE_TILES = {
-        # 4x4 buildings: power plant, seaport, nuclear, stadium
-        750: (4, 0, 0), 751: (4, -1, 0), 924: (4, -1, 0), 925: (4, -1, 0), 926: (4, -1, 0),
-        754: (4, 0, -1), 755: (4, -1, -1),
-        698: (4, 0, 0), 699: (4, -1, 0), 702: (4, 0, -1), 703: (4, -1, -1),
-        816: (4, 0, 0), 817: (4, -1, 0), 820: (4, 0, -1), 821: (4, -1, -1),
-        784: (4, 0, 0), 785: (4, -1, 0), 788: (4, 0, -1), 789: (4, -1, -1),
-        # 6x6 airport
-        716: (6, 0, 0), 717: (6, -1, 0), 718: (6, -2, 0), 719: (6, -3, 0),
-        722: (6, 0, -1), 723: (6, -1, -1), 724: (6, -2, -1), 725: (6, -3, -1),
-        728: (6, 0, -2), 729: (6, -1, -2), 730: (6, -2, -2), 731: (6, -3, -2),
-        734: (6, 0, -3), 735: (6, -1, -3), 736: (6, -2, -3), 737: (6, -3, -3),
-    }
-
     @staticmethod
-    def _check_big_zone(tile_id: int) -> tuple[int, int, int] | None:
-        return ClassicCity._BIG_ZONE_TILES.get(tile_id)
+    def _is_building_tile(tile_id: int) -> bool:
+        """Zone and building tiles, with their animations (radar, smoke, football, reactor)."""
+        return (
+            ClassicCity._bulldoze_group(tile_id) is not None
+            or 832 <= tile_id <= 839
+            or 844 <= tile_id <= 859
+            or 884 <= tile_id <= 947
+            or 952 <= tile_id <= 955
+        )
+
+    def _find_zone_owner(self, x: int, y: int) -> tuple[int, int, int] | None:
+        """Return (centre x, centre y, size) of the working building that covers a tile."""
+        # A block of size n covers centre-1..centre+n-2; the largest building is 6x6.
+        for cy in range(y - 4, y + 2):
+            for cx in range(x - 4, x + 2):
+                if not self.in_bounds(cx, cy):
+                    continue
+                value = self.grid[cy][cx]
+                size = self._zone_size(self.tile_id(value), value)
+                if size and x <= cx + size - 2 and y <= cy + size - 2:
+                    return cx, cy, size
+        return None
 
     @staticmethod
     def _bulldoze_group(tile_id: int) -> tuple[object, int] | None:
@@ -1808,7 +1812,7 @@ class ClassicCity:
                 for by in range(cy - 1, cy + size - 1):
                     for bx in range(cx - 1, cx + size - 1):
                         member = self._bulldoze_group(self.tile_id(self.tile(bx, by)))
-                        if member is not None and member[0] == key:
+                        if member is not None and member[0] == key and self._find_zone_owner(bx, by) is None:
                             count += 1
                 if count > best_count:
                     best_count = count
