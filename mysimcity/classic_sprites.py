@@ -1,0 +1,592 @@
+"""Moving objects and short-lived effects for classic Micropolis cities."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+
+TRAIN = "train"
+COPTER = "copter"
+PLANE = "plane"
+SHIP = "ship"
+MONSTER = "monster"
+TORNADO = "tornado"
+EXPLOSION = "explosion"
+
+_RIVER = 2  # C++ RIVER tile: a monster dies on it while its count lasts.
+_TILE_MASK = 0x03FF
+_ZONE_BIT = 0x0400
+_BURN_BIT = 0x2000
+
+
+@dataclass(slots=True)
+class ClassicSprite:
+    kind: str
+    x: float
+    y: float
+    frame: int = 0
+    direction: int = 0
+    dest_x: float = 0.0
+    dest_y: float = 0.0
+    orig_x: float = 0.0
+    orig_y: float = 0.0
+    count: int = 0
+    control: int = -1
+    new_direction: int = 0
+    step: int = 0
+    flag: int = 0
+    move_count: int = 0
+    sound_count: int = 0
+
+
+class ClassicSpriteManager:
+    """Generate and advance classic sprites in 16-pixel world coordinates."""
+
+    def __init__(self) -> None:
+        self.sprites: list[ClassicSprite] = []
+        self.cycle = 0
+
+    def reset(self) -> None:
+        self.sprites.clear()
+
+    def _tile_value(self, city, x: int, y: int) -> int:
+        if not city.in_bounds(x, y):
+            return -1
+        return city.tile(x, y)
+
+    def _tile(self, city, x: int, y: int) -> int:
+        value = self._tile_value(city, x, y)
+        return city.tile_id(value) if value >= 0 else -1
+
+    def _random(self, city, stop: int) -> int:
+        return city.random.randrange(stop)
+
+    def direct_copter_to(self, x: int, y: int) -> None:
+        """C addToTrafficDensityMap: aim the first helicopter on business-as-usual at a tile."""
+        for sprite in self.sprites:
+            if sprite.kind == COPTER:
+                if sprite.control == -1:
+                    sprite.dest_x = x * 16
+                    sprite.dest_y = y * 16
+                return
+
+    def _has(self, kind: str) -> bool:
+        return any(sprite.kind == kind and sprite.frame > 0 for sprite in self.sprites)
+
+    def _is_rail(self, city, x: int, y: int) -> bool:
+        return 224 <= self._tile(city, x, y) <= 238
+
+    def _is_channel(self, city, x: int, y: int) -> bool:
+        tile = self._tile(city, x, y)
+        return tile in (2, 4, 79, 95, 208, 209, 224, 225)
+
+    def scan_columns(self, city, start_x: int, end_x: int) -> None:
+        """Run sprite generators where the original engine scans map tiles."""
+        total_population = sum(city.zone_population.values())
+        for x in range(start_x, end_x):
+            for y in range(len(city.grid)):
+                tile = self._tile(city, x, y)
+                if 224 <= tile <= 238 and total_population > 20:
+                    if not self._has(TRAIN) and self._random(city, 25) == 0:
+                        self.generate_train(x, y, city)
+
+                value = self._tile_value(city, x, y)
+                if not value & 0x8000:
+                    continue
+                if tile == 716:
+                    if self._random(city, 5) == 0:
+                        self.generate_plane(city, x, y)
+                    elif self._random(city, 12) == 0:
+                        self.generate_copter(city, x, y)
+                elif tile == 698 and not self._has(SHIP):
+                    self.generate_ship(city)
+
+    def step(self, city) -> None:
+        self.cycle += 1
+
+        for sprite in tuple(self.sprites):
+            if sprite.frame <= 0:
+                continue
+            if sprite.kind == TRAIN:
+                self._move_train(city, sprite)
+            elif sprite.kind == COPTER:
+                self._move_copter(city, sprite)
+            elif sprite.kind == PLANE:
+                self._move_plane(city, sprite)
+            elif sprite.kind == SHIP:
+                self._move_ship(city, sprite)
+            elif sprite.kind == MONSTER:
+                self._move_monster(city, sprite)
+            elif sprite.kind == TORNADO:
+                self._move_tornado(city, sprite)
+            elif sprite.kind == EXPLOSION:
+                if self.cycle & 1 == 0:
+                    sprite.frame += 1
+                if sprite.frame > 6:
+                    # C++ doExplosionSprite: when the blast ends it may start fires around it.
+                    sprite.frame = 0
+                    px, py = sprite.x + 48, sprite.y
+                    for fx, fy in ((px - 8, py + 16), (px - 24, py), (px + 8, py),
+                                   (px - 24, py + 32), (px + 8, py + 32)):
+                        self._start_fire(city, fx, fy)
+        self.sprites[:] = [sprite for sprite in self.sprites if sprite.frame > 0]
+
+    def generate_train(self, x: int, y: int, city) -> None:
+        from mysimcity.classic_city import HRAIL, VRAIL
+        tx, ty = x, y
+        candidates = list(range(4))
+        city.random.shuffle(candidates)
+        dxs = (0, 1, 0, -1, 0)
+        dys = (-1, 0, 1, 0, 0)
+        initial_direction = 0
+        initial_frame = 1
+        for direction in candidates:
+            nx, ny = tx + dxs[direction], ty + dys[direction]
+            tile = self._tile(city, nx, ny)
+            if 221 <= tile <= 238:
+                initial_direction = direction
+                initial_frame = 5 if tile in (HRAIL, VRAIL) else (1 if direction in (0, 2) else 3)
+                break
+        sprite = ClassicSprite(TRAIN, x * 16.0 - 39, y * 16.0 + 6, initial_frame, initial_direction)
+        self.sprites.append(sprite)
+
+    def generate_ship(self, city) -> None:
+        if self._has(SHIP):
+            return
+        width, height = len(city.grid[0]), len(city.grid)
+        edges = (
+            [(x, 0) for x in range(4, width - 2)],
+            [(0, y) for y in range(1, height - 2)],
+            [(x, height - 1) for x in range(4, width - 2)],
+            [(width - 1, y) for y in range(1, height - 2)],
+        )
+        for edge in edges:
+            if self._random(city, 4) != 0:
+                continue
+            for x, y in edge:
+                if self._tile(city, x, y) == 4:
+                    self._make_ship(x, y, width, height)
+                    return
+
+    def _make_ship(self, x: int, y: int, width: int, height: int) -> None:
+        if x < 4:
+            frame = 3
+        elif x >= width - 4:
+            frame = 7
+        elif y < 4:
+            frame = 5
+        elif y >= height - 4:
+            frame = 1
+        else:
+            frame = 3
+        self.sprites.append(ClassicSprite(
+            SHIP, x * 16.0 - 47, y * 16.0, frame, 10,
+            new_direction=frame, count=1,
+        ))
+
+    def generate_plane(self, city, x: int, y: int) -> None:
+        if self._has(PLANE):
+            return
+        px, py = x * 16.0 + 48, y * 16.0 + 12
+        if x > len(city.grid[0]) - 20:
+            px -= 148
+            direction, dest_x = 7, px - 200
+        else:
+            direction, dest_x = 11, px + 200
+        self.sprites.append(ClassicSprite(PLANE, px, py, direction, direction,
+                                          dest_x=dest_x, dest_y=py))
+
+    def generate_copter(self, city, x: int, y: int) -> None:
+        if self._has(COPTER):
+            return
+        px, py = x * 16.0, y * 16.0 + 30
+        self.sprites.append(ClassicSprite(
+            COPTER, px, py, 5, 5,
+            dest_x=self._random(city, len(city.grid[0]) * 16),
+            dest_y=self._random(city, len(city.grid) * 16),
+            orig_x=px - 30, orig_y=py, count=1500,
+        ))
+
+    def generate_explosion(self, x: int, y: int) -> None:
+        """C++ makeExplosion(x, y): tile coordinates, centred on the tile."""
+        self.generate_explosion_at(x * 16.0 + 8, y * 16.0 + 8)
+
+    def generate_explosion_at(self, px: float, py: float) -> None:
+        """C++ makeExplosionAt: pixel coordinates of the blast centre."""
+        self.sprites.append(ClassicSprite(EXPLOSION, px - 40, py - 16, 1))
+
+    @staticmethod
+    def _start_fire(city, px: float, py: float) -> None:
+        """C++ startFire: set one pixel position on fire if it is burnable and not zoned."""
+        x, y = math.floor(px / 16), math.floor(py / 16)
+        if not city.in_bounds(x, y):
+            return
+        value = city.grid[y][x]
+        if not (value & _BURN_BIT) and (value & _TILE_MASK) != 0:
+            return
+        if value & _ZONE_BIT:
+            return
+        city.grid[y][x] = city._random_fire()
+
+    def generate_tornado(self, city) -> ClassicSprite:
+        current = next((sprite for sprite in self.sprites if sprite.kind == TORNADO and sprite.frame > 0), None)
+        if current:
+            current.count = 200
+            return current
+        width, height = len(city.grid[0]) * 16, len(city.grid) * 16
+        x = self._random(city, max(1, width - 800)) + 400
+        y = self._random(city, max(1, height - 200)) + 100
+        sprite = ClassicSprite(TORNADO, x, y, 1, count=200)
+        self.sprites.append(sprite)
+        return sprite
+
+    def generate_monster(self, city, x: int | None = None, y: int | None = None) -> ClassicSprite:
+        current = next((sprite for sprite in self.sprites if sprite.kind == MONSTER and sprite.frame > 0), None)
+        if current:
+            current.count = 1000
+            current.sound_count = 1
+            current.dest_x, current.dest_y = self._monster_target(city)
+            return current
+        if x is None or y is None:
+            spot = self._monster_spawn_spot(city)
+            x, y = spot if spot is not None else (60, 50)
+        px, py = x * 16.0 + 48, y * 16.0
+        # C++ makeSprite SPRITE_MONSTER: initial frame faces map center.
+        half_w = len(city.grid[0]) * 16 / 2
+        half_h = len(city.grid) * 16 / 2
+        if px > half_w:
+            frame = 10 if py > half_h else 7
+        else:
+            frame = 4 if py > half_h else 1
+        dest_x, dest_y = self._monster_target(city)
+        sprite = ClassicSprite(
+            MONSTER, px, py, frame, count=1000,
+            dest_x=dest_x, dest_y=dest_y,
+            orig_x=px, orig_y=py,
+        )
+        self.sprites.append(sprite)
+        return sprite
+
+    @staticmethod
+    def _monster_target(city) -> tuple[float, float]:
+        """C++ monsters walk to the most polluted block (pollutionMaxX/Y << 4)."""
+        peak = city.maps.pollution_max
+        if peak is None:  # a clean city has no peak; fall back to the centre
+            peak = city.maps.city_center
+        return peak[0] * 16.0, peak[1] * 16.0
+
+    def _monster_spawn_spot(self, city) -> tuple[int, int] | None:
+        """Pick where a new monster starts.
+
+        C++ makeMonster (@todo: "Make monster over land, because it disappears if
+        it's made over water") starts on a river tile, and its first step reads the
+        tile at (x+5, y+1); when that is water the monster dies at once. This port
+        starts it on dirt or trees within 3 tiles of a river, where that check reads
+        land, falling back to the river tile itself when no such spot exists.
+        """
+        width, height = len(city.grid[0]), len(city.grid)
+        river = [
+            (tx, ty)
+            for ty, row in enumerate(city.grid)
+            for tx, value in enumerate(row)
+            if city.tile_id(value) == _RIVER
+        ]
+        if not river:
+            return None
+        near: set[tuple[int, int]] = set()
+        for rx, ry in river:
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    near.add((rx + dx, ry + dy))
+        land = [
+            (tx, ty)
+            for tx, ty in sorted(near)
+            if 0 <= tx < width and 0 <= ty < height
+            and (city.tile_id(city.grid[ty][tx]) == 0 or 21 <= city.tile_id(city.grid[ty][tx]) <= 43)
+            and self._tile(city, tx + 5, ty + 1) != _RIVER
+        ]
+        pool = land or [
+            (tx, ty) for tx, ty in river if self._tile(city, tx + 5, ty + 1) != _RIVER
+        ] or river
+        return pool[self._random(city, len(pool))]
+
+    def _move_train(self, city, sprite: ClassicSprite) -> None:
+        dxs = (0, 16, 0, -16, 0)
+        dys = (-16, 0, 16, 0, 0)
+        sprite.x += (0, 4, 0, -4, 0)[sprite.direction]
+        sprite.y += (-4, 0, 4, 0, 0)[sprite.direction]
+        if self.cycle & 3:
+            return
+        tx, ty = int((sprite.x + 48) // 16), int(sprite.y // 16)
+        candidates = list(range(4))
+        city.random.shuffle(candidates)
+        found = False
+        for direction in candidates:
+            if sprite.direction != 4 and direction == ((sprite.direction + 2) & 3):
+                continue
+            nx, ny = tx + (dxs[direction] // 16), ty + (dys[direction] // 16)
+            tile = self._tile(city, nx, ny)
+            if 221 <= tile <= 238:
+                sprite.direction = direction
+                from mysimcity.classic_city import HRAIL, VRAIL
+                sprite.frame = 5 if tile in (HRAIL, VRAIL) else (1 if direction in (0, 2) else 3)
+                found = True
+                break
+        if not found:
+            if sprite.direction == 4:
+                sprite.frame = 0
+            else:
+                sprite.direction = 4
+
+    def _move_copter(self, city, sprite: ClassicSprite) -> None:
+        if sprite.sound_count > 0:
+            sprite.sound_count -= 1
+        if sprite.control < 0:
+            sprite.count = max(0, sprite.count - 1)
+            if sprite.count == 0:
+                target = next((s for s in self.sprites if s.kind in (MONSTER, TORNADO) and s.frame > 0), None)
+                sprite.dest_x, sprite.dest_y = ((target.x, target.y) if target else (sprite.orig_x, sprite.orig_y))
+                if (sprite.x - sprite.orig_x) ** 2 + (sprite.y - sprite.orig_y) ** 2 < 30 ** 2:
+                    sprite.frame = 0
+                    return
+        elif self._distance(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y) < 16:
+            sprite.dest_x, sprite.dest_y = sprite.orig_x, sprite.orig_y
+            sprite.control = -1
+        if self.cycle & 3 == 0:
+            sprite.frame = self._turn_to(sprite.frame, self._direction8(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y))
+        velocities = ((0, 0), (0, -5), (3, -3), (5, 0), (3, 3), (0, 5), (-3, 3), (-5, 0), (-3, -3))
+        dx, dy = velocities[sprite.frame]
+        sprite.x += dx
+        sprite.y += dy
+
+    def _move_plane(self, city, sprite: ClassicSprite) -> None:
+        if self.cycle % 5 == 0:
+            if sprite.frame > 8:
+                sprite.frame -= 1
+                if sprite.frame < 9:
+                    sprite.frame = 3
+            else:
+                sprite.frame = self._turn_to(sprite.frame, self._direction8(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y))
+        if self._distance(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y) < 50:
+            sprite.dest_x = self._random(city, len(city.grid[0]) * 16 + 100) - 50
+            sprite.dest_y = self._random(city, len(city.grid) * 16 + 100) - 50
+        velocities = ((0, 0), (0, -8), (6, -6), (8, 0), (6, 6), (0, 8), (-6, 6), (-8, 0), (-6, -6), (8, 0), (8, 0), (8, 0))
+        dx, dy = velocities[sprite.frame]
+        sprite.x += dx
+        sprite.y += dy
+        if not (-64 <= sprite.x <= len(city.grid[0]) * 16 + 64 and -64 <= sprite.y <= len(city.grid) * 16 + 64):
+            sprite.frame = 0
+
+    def _move_ship(self, city, sprite: ClassicSprite) -> None:
+        sprite.count = max(0, sprite.count - 1)
+        if sprite.count == 0:
+            sprite.count = 9
+            if sprite.frame != sprite.new_direction:
+                sprite.frame = self._turn_to(sprite.frame, sprite.new_direction)
+                return
+            tx, ty = int((sprite.x + 47) // 16), int(sprite.y // 16)
+            choices = list(range(1, 9))
+            city.random.shuffle(choices)
+            for direction in choices:
+                if direction == sprite.direction:
+                    continue
+                dx, dy = self._direction_delta(direction)
+                if self._is_channel(city, tx + dx, ty + dy):
+                    sprite.new_direction = direction
+                    sprite.frame = self._turn_to(sprite.frame, direction)
+                    sprite.direction = ((direction + 3) % 8) + 1
+                    break
+            else:
+                sprite.direction = 10
+                sprite.new_direction = self._random(city, 8) + 1
+        elif sprite.frame == sprite.new_direction:
+            dx, dy = self._direction_delta(sprite.frame)
+            sprite.x += dx * 2
+            sprite.y += dy * 2
+        if not (-48 <= sprite.x <= len(city.grid[0]) * 16 and -48 <= sprite.y <= len(city.grid) * 16):
+            sprite.frame = 0
+
+    # C++ getDir() bucket table: index -> direction 0..8.
+    _GDTAB = (0, 3, 2, 1, 3, 4, 5, 7, 6, 5, 7, 8, 1)
+
+    # C++ doMonsterSprite tables. Index 4 means "stand still" (frames 13-16).
+    _MONSTER_GX = (2, 2, -2, -2, 0)
+    _MONSTER_GY = (-2, 2, 2, -2, 0)
+    _MONSTER_ND1 = (0, 1, 2, 3)
+    _MONSTER_ND2 = (1, 2, 3, 0)
+    _MONSTER_NN1 = (2, 5, 8, 11)
+    _MONSTER_NN2 = (11, 2, 5, 8)
+
+    def _get_dir(self, org_x: float, org_y: float, des_x: float, des_y: float) -> tuple[int, int]:
+        """Port of Micropolis::getDir: return (direction 0-8, Manhattan distance)."""
+        disp_x = int(des_x) - int(org_x)
+        disp_y = int(des_y) - int(org_y)
+        if disp_x < 0:
+            z = 11 if disp_y < 0 else 8
+        else:
+            z = 2 if disp_y < 0 else 5
+        disp_x, disp_y = abs(disp_x), abs(disp_y)
+        abs_dist = disp_x + disp_y
+        if disp_x * 2 < disp_y:
+            z += 1
+        # The original's second test (dispY * 2 < dispY) can never hold, so it is not ported.
+        return self._GDTAB[z], abs_dist
+
+    def _move_monster(self, city, sprite: ClassicSprite) -> None:
+        """Port of Micropolis::doMonsterSprite, the control == -1 ("business as usual") path."""
+        if sprite.sound_count > 0:
+            sprite.sound_count -= 1
+
+        d = (sprite.frame - 1) // 3
+        if d < 4:  # walking frames 1-12: direction d, animation step z
+            z = (sprite.frame - 1) % 3
+            if z == 2:
+                sprite.step = 0
+            if z == 0:
+                sprite.step = 1
+            z += 1 if sprite.step else -1
+
+            _, abs_dist = self._get_dir(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y)
+            if abs_dist < 60:
+                if sprite.flag == 0:
+                    sprite.flag = 1
+                    sprite.dest_x, sprite.dest_y = sprite.orig_x, sprite.orig_y
+                else:
+                    sprite.frame = 0
+                    return
+
+            c, _ = self._get_dir(sprite.x, sprite.y, sprite.dest_x, sprite.dest_y)
+            c = int((c - 1) / 2)  # C integer division truncates toward zero
+            if c != d and self._random(city, 10) == 0:
+                z = self._MONSTER_ND1[d] if self._random(city, 2) else self._MONSTER_ND2[d]
+                d = 4  # turn: next tick it stands still in frames 13-16
+                if not sprite.sound_count:
+                    sprite.sound_count = 50 + self._random(city, 100)
+        else:  # standing frames 13-16 after a turn
+            d = 4
+            z = (sprite.frame - 13) & 3
+            if self._random(city, 4) == 0:
+                z = self._MONSTER_NN1[z] if self._random(city, 2) else self._MONSTER_NN2[z]
+                d = (z - 1) // 3
+                z = (z - 1) % 3
+
+        sprite.frame = min(d * 3 + z + 1, 16)
+        sprite.x += self._MONSTER_GX[d]
+        sprite.y += self._MONSTER_GY[d]
+
+        if sprite.count > 0:
+            sprite.count -= 1
+
+        # getChar(x + xHot, y + yHot): off-map kills; river kills while count lasts.
+        tile = self._tile(city, math.floor((sprite.x + 40) / 16), math.floor((sprite.y + 16) / 16))
+        if tile == -1 or (tile == _RIVER and sprite.count != 0 and sprite.control == -1):
+            sprite.frame = 0
+        if sprite.frame:
+            self._collide(city, sprite, (TRAIN, SHIP, PLANE, COPTER))
+        # C++ destroyMapTile(x + 48, y + 16) runs even if the monster just died.
+        self._destroy_tile(city, math.floor((sprite.x + 48) / 16), math.floor((sprite.y + 16) / 16))
+
+    def _move_tornado(self, city, sprite: ClassicSprite) -> None:
+        # C++ animation: cycles between frames 1, 2, 3 using flag
+        if sprite.frame == 2:
+            sprite.frame = 3 if sprite.flag else 1
+        else:
+            sprite.flag = 1 if sprite.frame == 1 else 0
+            sprite.frame = 2
+
+        if sprite.count > 0:
+            sprite.count -= 1
+
+        # C++ movement: random from 6 options (CDx, CDy)
+        dxs = (2, 3, 2, 0, -2, -3)
+        dys = (-2, 0, 2, 3, 2, 0)
+        z = self._random(city, 5)
+        sprite.x += dxs[z]
+        sprite.y += dys[z]
+
+        # Check bounds (approximate)
+        width, height = len(city.grid[0]) * 16, len(city.grid) * 16
+        if not (0 <= sprite.x <= width and 0 <= sprite.y <= height):
+            sprite.frame = 0
+            return
+
+        if sprite.count != 0 and self._random(city, 500) == 0:
+            sprite.frame = 0
+            return
+
+        # Destroy map tile at offset (x + 48, y + 40) in pixels
+        tx = int((sprite.x + 48) // 16)
+        ty = int((sprite.y + 40) // 16)
+        self._destroy_tile(city, tx, ty)
+        self._collide(city, sprite, (TRAIN, SHIP, PLANE, COPTER))
+
+    def _destroy_tile(self, city, x: int, y: int) -> None:
+        from .classic_city import BURN_BIT, RIVER, ZONE_BIT, TREEBASE, ROADBASE, LASTROAD, RZB, TINYEXP, LASTTINYEXP
+        from .classic_city import HPOWER, VPOWER, HRAIL, VRAIL, BRWH, BRWV, BULLBIT, ANIMBIT
+
+        if not city.in_bounds(x, y):
+            return
+        value = city.grid[y][x]
+        t = city.tile_id(value)
+
+        if t >= TREEBASE:
+            if not (value & BURN_BIT):
+                if ROADBASE <= t <= LASTROAD:
+                    city.grid[y][x] = RIVER
+                return
+
+            if value & ZONE_BIT:
+                self.generate_explosion(x, y)
+                if t > RZB:
+                    self.generate_explosion(x, y)
+
+            # checkWet equivalent
+            if t in (HPOWER, VPOWER, HRAIL, VRAIL, BRWH, BRWV):
+                city.grid[y][x] = RIVER
+            else:
+                city.grid[y][x] = (TINYEXP if True else (LASTTINYEXP - 3)) | BULLBIT | ANIMBIT
+
+    # C++ makeSprite xHot/yHot: collision point offsets in pixels.
+    _HOT = {
+        TRAIN: (40, -8), SHIP: (48, 0), MONSTER: (40, 16), COPTER: (40, -8),
+        PLANE: (48, 16), TORNADO: (40, 36), EXPLOSION: (40, 16),
+    }
+
+    def _collide(self, city, sprite: ClassicSprite, kinds: tuple[str, ...]) -> None:
+        """Port of checkSpriteCollision: Manhattan distance < 30 between collision points."""
+        if sprite.frame <= 0:
+            return
+        hx, hy = self._HOT[sprite.kind]
+        px, py = sprite.x + hx, sprite.y + hy
+        for other in self.sprites:
+            if other is sprite or other.kind not in kinds or other.frame <= 0:
+                continue
+            ox, oy = self._HOT[other.kind]
+            if abs(px - (other.x + ox)) + abs(py - (other.y + oy)) < 30:
+                # C++ explodeSprite: blast at the collision point, after the sprite dies.
+                other.frame = 0
+                self.generate_explosion_at(other.x + ox, other.y + oy)
+
+    @staticmethod
+    def _distance(x1: float, y1: float, x2: float, y2: float) -> float:
+        return ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+
+    @staticmethod
+    def _direction_delta(direction: int) -> tuple[int, int]:
+        return ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1))[direction - 1]
+
+    @staticmethod
+    def _direction8(x: float, y: float, dest_x: float, dest_y: float) -> int:
+        dx, dy = dest_x - x, dest_y - y
+        if not dx and not dy:
+            return 1
+        angle = math.atan2(dx, -dy) % (2 * math.pi)
+        return int(round(angle / (math.pi / 4))) % 8 + 1
+
+    @staticmethod
+    def _turn_to(current: int, target: int) -> int:
+        if current == target:
+            return current
+        forward = (target - current) % 8
+        return (current + (1 if forward < 4 else -1) - 1) % 8 + 1
