@@ -33,9 +33,9 @@ class ScriptedRandom:
     def randrange(self, start: int, stop: int | None = None) -> int:
         if stop is None and start == 8:
             return 0
-        if stop is None and start in (5, 35):
+        if stop is None and start in (6, 36):  # C getRandom(5) and getRandom(35)
             return start - 1
-        if stop is None and start == 2:
+        if stop is None and start == 3:  # C getRandom(2)
             return 0
         if stop is None and start == 65_536:
             # C getRandom16(): a zone grows only when the low three bits are zero.
@@ -298,13 +298,14 @@ class ClassicCityTests(unittest.TestCase):
 
         city = ClassicCity.generate_new(seed=1234)
         city.grid = [[0] * MAP_WIDTH for _ in range(MAP_HEIGHT)]
-        city.grid[40][40] = 716 | POWER_BIT
-        city.grid[60][60] = 698 | POWER_BIT
         city.grid[0][4] = 4
-        city.grid[10][10] = 292 | ZONE_BIT
         city.grid[20][20] = 224
+        city.total_pop = 21
+        city.city_time = 1
 
         with patch.object(city.random, "randrange", return_value=0):
+            city._do_special_zone(40, 40, 716 | POWER_BIT)
+            city._do_special_zone(60, 60, 698 | POWER_BIT)
             city.sprites.scan_columns(city, 0, MAP_WIDTH)
 
         kinds = {sprite.kind for sprite in city.sprites.sprites}
@@ -314,7 +315,7 @@ class ClassicCityTests(unittest.TestCase):
 
         city.sprites.reset()
         with patch.object(city.random, "randrange", side_effect=[1, 0, 0, 0]):
-            city.sprites.scan_columns(city, 40, 41)
+            city._do_special_zone(40, 40, 716 | POWER_BIT)
         self.assertIn("copter", {sprite.kind for sprite in city.sprites.sprites})
 
     def test_helicopter_and_disaster_sprites_have_native_frames_and_expire(self) -> None:
@@ -341,8 +342,7 @@ class ClassicCityTests(unittest.TestCase):
 
         city = ClassicCity.generate_new(seed=1234)
         city.grid = [[0] * MAP_WIDTH for _ in range(MAP_HEIGHT)]
-        city.grid[30][30] = 4
-        city.grid[30][31] = 4
+        city.grid[30] = [4] * MAP_WIDTH
         city.sprites._make_ship(30, 30, MAP_WIDTH, MAP_HEIGHT)
         start_x = city.sprites.sprites[0].x
 

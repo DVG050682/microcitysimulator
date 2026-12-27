@@ -1,7 +1,7 @@
 """Zone growth for classic cities: a port of the C++ zone.cpp (doZone and friends).
 
 Every zone centre tile is visited once per scan (see ``grow_zones_in_columns``).
-Random numbers follow the C++ calls: ``getRandom(n)`` is ``randrange(n)``,
+Random numbers follow the C++ calls: ``getRandom(n)`` returns 0 to n, both included,
 ``getRandom16()`` is ``randrange(65536)`` and ``getRandom16Signed()`` is a
 signed 16-bit value. C integer division truncates toward zero, so the helpers
 ``_cdiv`` and ``_cmod`` reproduce it for the negative tile offsets the original uses.
@@ -72,7 +72,8 @@ def _cmod(a: int, b: int) -> int:
 
 
 def _rnd(city, n: int) -> int:
-    return city.random.randrange(n)
+    """C getRandom: 0 to n, both included."""
+    return city.random.randrange(n + 1)
 
 
 def _rnd16(city) -> int:
@@ -316,7 +317,7 @@ def make_hospital(city, x: int, y: int) -> None:
         city.need_hospital = 0
         return
     if city.need_church > 0:
-        church_type = _rnd(city, 7)  # 0 to 6, as in C
+        church_type = _rnd(city, 7)  # eight kinds, 0 to 7
         tile = CHURCH0 if church_type == 0 else CHURCHES[1] + (church_type - 1) * 9
         zone_plop(city, x, y, tile - 4)
         city.need_church = 0
@@ -353,6 +354,7 @@ def _do_residential(city, x: int, y: int, zone_power: bool) -> None:
     tile = city.grid[y][x] & LOMASK
     tpop = free_pop(city, x, y) if tile == FREEZ else res_zone_pop(tile)
     city._census_work["residential"] += tpop
+    city.zone_counts["residential"] += 1
     traffic = city.make_traffic(x, y, "commercial") if tpop > _rnd(city, 35) else 1
     if traffic == -1:
         _res_out(city, x, y, tpop, _land_pollution_value(city, x, y))
@@ -375,6 +377,7 @@ def _do_commercial(city, x: int, y: int, zone_power: bool) -> None:
     tile = city.grid[y][x] & LOMASK
     tpop = com_zone_pop(tile)
     city._census_work["commercial"] += tpop
+    city.zone_counts["commercial"] += 1
     traffic = city.make_traffic(x, y, "industrial") if tpop > _rnd(city, 5) else 1
     if traffic == -1:
         _com_out(city, x, y, tpop, _land_pollution_value(city, x, y))
@@ -395,6 +398,7 @@ def _do_industrial(city, x: int, y: int, zone_power: bool) -> None:
     tile = city.grid[y][x] & LOMASK
     tpop = ind_zone_pop(tile)
     city._census_work["industrial"] += tpop
+    city.zone_counts["industrial"] += 1
     traffic = city.make_traffic(x, y, "residential") if tpop > _rnd(city, 5) else 1
     if traffic == -1:
         _ind_out(city, x, y, tpop, _rnd16(city) & 1)
@@ -428,11 +432,7 @@ def _do_hospital_church(city, x: int, y: int) -> None:
 
 def do_zone(city, x: int, y: int) -> None:
     """C doZone: dispatch one zone centre tile to its handler."""
-    zone_power = set_zone_power(city, x, y)
-    if zone_power:
-        city.powered_zone_count += 1
-    else:
-        city.unpowered_zone_count += 1
+    zone_power = set_zone_power(city, x, y)  # recompute_power has counted it already
     value = city.grid[y][x]
     tile = value & LOMASK
     if PORTBASE < tile < CHURCH1BASE:
@@ -448,7 +448,7 @@ def do_zone(city, x: int, y: int) -> None:
 
 
 def update_needs(city) -> None:
-    """C simUpdate: hospitals and churches are needed in proportion to the population."""
+    """C take10Census: hospitals and churches are needed in proportion to the population."""
     res_scaled = city._census_work["residential"] >> 8
     if city.hospital_pop < res_scaled:
         city.need_hospital = 1

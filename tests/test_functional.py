@@ -197,10 +197,11 @@ class FunctionalTests(unittest.TestCase):
         # Generate train
         self.city.sprites.generate_train(45, 50, self.city)
         train = self.city.sprites.sprites[0]
-        
-        # Should be horizontal (frame 3 after UI adjustment)
-        self.assertEqual(train.frame, 3)
-        self.assertEqual(train.direction, 1)  # East
+        for _ in range(4):  # C doTrainSprite picks a direction every fourth step
+            self.city.sprites.step(self.city)
+
+        self.assertEqual(train.frame, 2)  # C frame for east-west track
+        self.assertIn(train.direction, (1, 3))
 
     def test_train_vertical_orientation(self) -> None:
         """Test that train appears vertical on vertical rails."""
@@ -212,6 +213,8 @@ class FunctionalTests(unittest.TestCase):
         # Generate train
         self.city.sprites.generate_train(50, 45, self.city)
         train = self.city.sprites.sprites[0]
+        for _ in range(4):
+            self.city.sprites.step(self.city)
         
         # Should be vertical (frame 1) and direction 0 (north) or 2 (south)
         self.assertEqual(train.frame, 1)
@@ -233,7 +236,8 @@ class FunctionalTests(unittest.TestCase):
             self.city.sprites.step(self.city)
         
         train = self.city.sprites.sprites[0]
-        self.assertGreater(train.x, original_x)
+        self.assertNotEqual(train.x, original_x)  # east or west, at random
+        self.assertEqual(train.y, 50 * 16 + 6)
 
     # ==================== DISASTER TESTS ====================
 
@@ -404,8 +408,8 @@ class FunctionalTests(unittest.TestCase):
     def test_damaged_large_building_can_be_bulldozed_from_footprint_edge(self) -> None:
         """A large building whose center tile was destroyed must still be
         removable via checkBigZone (C++ tool.cpp), like the original."""
-        city = ClassicCity.generate_new(seed=1234)
-        city.funds = 100_000
+        self._clear_map()
+        city = self.city
 
         result = city.place_tool(CityTool.STADIUM, 50, 50)
         self.assertTrue(result.success)
@@ -418,7 +422,7 @@ class FunctionalTests(unittest.TestCase):
         self.assertTrue(result.success, result.message)
 
         # The whole 4x4 footprint becomes animated rubble tiles.
-        rubble_ids = {TINYEXP, TINYEXP + 1}
+        rubble_ids = {TINYEXP, TINYEXP + 1, TINYEXP + 2}
         for dy in range(-1, 3):
             for dx in range(-1, 3):
                 self.assertIn(
@@ -430,8 +434,8 @@ class FunctionalTests(unittest.TestCase):
     def test_small_building_can_be_bulldozed_from_any_footprint_tile(self) -> None:
         """3x3 buildings/zones must be removable from any footprint tile,
         not only the ZONEBIT center (implicit center detection)."""
-        city = ClassicCity.generate_new(seed=1234)
-        city.funds = 100_000
+        self._clear_map()
+        city = self.city
 
         result = city.place_tool(CityTool.FIRE, 50, 50)
         self.assertTrue(result.success)
@@ -440,7 +444,7 @@ class FunctionalTests(unittest.TestCase):
         result = city.place_tool(CityTool.BULLDOZER, 49, 49)
         self.assertTrue(result.success, result.message)
 
-        rubble_ids = {TINYEXP, TINYEXP + 1, 44, 45, 46, 47}
+        rubble_ids = {TINYEXP, TINYEXP + 1, TINYEXP + 2, 44, 45, 46, 47}
         for dy in range(-1, 2):
             for dx in range(-1, 2):
                 self.assertIn(

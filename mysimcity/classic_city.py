@@ -85,11 +85,15 @@ ROADBASE = 64
 LASTROAD = 206
 RZB = 265
 TINYEXP = 860
+SOMETINYEXP = 864  # C: from here on, debris that has finished exploding
 LASTTINYEXP = 867
 BULLBIT = 0x1000
 ANIMBIT = 0x0800
-BRWH = 79
-BRWV = 95
+BRWH = 79  # open drawbridge over a horizontal road
+BRWV = 95  # open drawbridge over a vertical road
+HBRDG = (828, 829, 830, 831)  # raised pieces of the horizontal drawbridge
+VBRDG = (948, 949, 950, 951)
+FOUNTAIN = 840
 HPOWER = 208
 VPOWER = 209
 HRAIL = 224
@@ -137,6 +141,23 @@ RESBASE = 240            # first empty residential tile
 HOUSE = 249              # LHTHR: first house tile
 LASTZONE = 826
 DISASTER_CHANCE = (10 * 48, 5 * 48, 60)  # doDisasters DisChance, per game level
+GAME_LEVELS = ("easy", "medium", "hard")
+START_FUNDS = (20_000, 10_000, 5_000)  # setGameLevelFunds
+TRAFFIC_TILES = (64, 80, 144)  # first road tile without, with light and with heavy traffic
+
+# C doBridge: (dx, dy, open tile, closed tile) for the seven tiles of a drawbridge.
+HORIZONTAL_DRAWBRIDGE = (
+    (-2, -1, HBRDG[1] | BULLBIT, RIVER), (2, -1, HBRDG[3] | BULLBIT, RIVER),
+    (-2, 0, HBRDG[0] | BULLBIT, 64 | BULLBIT), (-1, 0, RIVER, 64 | BULLBIT),
+    (0, 0, BRWH | BULLBIT, 64 | BULLBIT), (1, 0, RIVER, 64 | BULLBIT),
+    (2, 0, HBRDG[2] | BULLBIT, 64 | BULLBIT),
+)
+VERTICAL_DRAWBRIDGE = (
+    (0, -2, VBRDG[0] | BULLBIT, 65 | BULLBIT), (1, -2, VBRDG[1] | BULLBIT, RIVER),
+    (0, -1, RIVER, 65 | BULLBIT), (0, 0, BRWV | BULLBIT, 65 | BULLBIT),
+    (0, 1, RIVER, 65 | BULLBIT), (0, 2, VBRDG[2] | BULLBIT, 65 | BULLBIT),
+    (1, 2, VBRDG[3] | BULLBIT, RIVER),
+)
 
 # Scenarios (C++ enum Scenario). A scenario city is recognised by its file name.
 SC_NONE, SC_DULLSVILLE, SC_SAN_FRANCISCO, SC_HAMBURG = 0, 1, 2, 3
@@ -270,7 +291,14 @@ class ClassicCity:
         self.res_valve = struct.unpack_from(">h", data, HISTORY_BYTES + 10)[0]
         self.com_valve = struct.unpack_from(">h", data, HISTORY_BYTES + 12)[0]
         self.ind_valve = struct.unpack_from(">h", data, HISTORY_BYTES + 14)[0]
-        self.game_level = min(2, max(0, struct.unpack_from(">h", data, HISTORY_BYTES + 30)[0]))
+        self.game_level = struct.unpack_from(">h", data, HISTORY_BYTES + 30)[0]
+        if not 0 <= self.game_level <= 2:  # C simLoadInit: anything else means easy
+            self.game_level = 0
+        self.crime_ramp = struct.unpack_from(">h", data, HISTORY_BYTES + 20)[0]
+        self.pollution_ramp = struct.unpack_from(">h", data, HISTORY_BYTES + 22)[0]
+        self.auto_bulldoze = True  # C options, set by the interface and written to the file
+        self.auto_goto = True
+        self.enable_sound = True
         self.phase = 0
         self.sim_cycle = 0
         self._census_work = {"residential": 0, "commercial": 0, "industrial": 0}
@@ -283,9 +311,12 @@ class ClassicCity:
         # C evaluate.cpp state; cityEvaluation runs at each tax period (see classic_evaluate).
         self.problem_order: list[int] = [7] * 4  # 7 = no problem (CVP_NUMPROBLEMS)
         self.problem_votes: list[int] = [0] * 7
-        self.city_score = 500
+        self.city_score = struct.unpack_from(">h", data, HISTORY_BYTES + 34)[0]
+        if not 1 <= self.city_score <= 999:
+            self.city_score = 500
         self.city_score_delta = 0
         self.city_yes = 50
+        self._initial_evaluation = True  # C doInitialEval
         self.city_pop = 0
         self.city_pop_delta = 0
         self.assessed_value = 0
@@ -293,9 +324,13 @@ class ClassicCity:
         self.unpowered_zone_count = 0
         self.road_total = 0
         self.rail_total = 0
+        self.total_pop = 1  # C totalPop, refreshed with the valves
+        self.zone_counts = {"residential": 0, "commercial": 0, "industrial": 0}
+        self.last_growth_pop = 0  # C cityPopLast
+        self.last_growth_news = ""  # C categoryLast
         self.pending_messages: list[str] = []
-        self.powered_zone_count = 0
-        self.unpowered_zone_count = 0
+        self.minor_messages: list[str] = []  # shown only when nothing else is on screen
+        self.pending_sounds: list[str] = []
         self.traffic_random_state = 1989
         self.random = random.Random(1989)
         self.enable_disasters = True
@@ -328,6 +363,7 @@ class ClassicCity:
         from .classic_maps import ClassicCityMaps
 
         self.maps = ClassicCityMaps()
+        self._place_station_effects()
         self.maps.initialize(self)
         self._estimate_budget_census()
         self.recalculate_budget_funds()
@@ -371,41 +407,16 @@ class ClassicCity:
         raise FileNotFoundError(f"No Micropolis .cty maps found in {cities_dir}")
 
     @classmethod
-    def generate_new(cls, seed: int | None = None, name: str = "New City") -> ClassicCity:
-        """Create an untouched city with generated terrain and starting funds."""
+    def generate_new(cls, seed: int | None = None, name: str = "New City", level: int = 0) -> ClassicCity:
+        """Create an untouched city: generated terrain, and the funds of the chosen level."""
+        from .classic_generate import generate_map
+
         if seed is None:
             seed = random.SystemRandom().getrandbits(32)
-        rng = random.Random(seed)
-        grid = [[DIRT] * MAP_WIDTH for _ in range(MAP_HEIGHT)]
-
-        river_x = rng.randint(24, MAP_WIDTH - 24)
-        for y in range(MAP_HEIGHT):
-            if y % 4 == 0:
-                river_x = min(MAP_WIDTH - 8, max(8, river_x + rng.choice((-1, 0, 0, 1))))
-            for dx in (-1, 0):
-                grid[y][river_x + dx] = RIVER
-
-        for _ in range(4):
-            center_x = rng.randint(12, MAP_WIDTH - 13)
-            center_y = rng.randint(10, MAP_HEIGHT - 11)
-            radius_x = rng.randint(2, 5)
-            radius_y = rng.randint(2, 4)
-            for y in range(center_y - radius_y, center_y + radius_y + 1):
-                for x in range(center_x - radius_x, center_x + radius_x + 1):
-                    if ((x - center_x) / radius_x) ** 2 + ((y - center_y) / radius_y) ** 2 <= 1:
-                        grid[y][x] = RIVER
-
-        for _ in range(28):
-            x = rng.randint(6, MAP_WIDTH - 7)
-            y = rng.randint(6, MAP_HEIGHT - 7)
-            for _ in range(rng.randint(18, 55)):
-                x = min(MAP_WIDTH - 2, max(1, x + rng.choice((-1, 0, 1))))
-                y = min(MAP_HEIGHT - 2, max(1, y + rng.choice((-1, 0, 1))))
-                if grid[y][x] == DIRT:
-                    grid[y][x] = 37 | BURN_BIT | BULLDOZE_BIT
-
+        grid = generate_map(MAP_WIDTH, MAP_HEIGHT, seed)
         data = bytearray(CLASSIC_CITY_BYTES)
-        struct.pack_into(">I", data, HISTORY_BYTES + 100, 20_000)
+        struct.pack_into(">240h", data, 5 * 480, *[128] * 240)  # C initSimMemory: cash history at zero
+        struct.pack_into(">h", data, HISTORY_BYTES + 30, level)
         struct.pack_into(">h", data, HISTORY_BYTES + 112, 7)
         for index in (58, 60, 62):
             struct.pack_into(">I", data, HISTORY_BYTES + index * 2, 65_536)
@@ -413,7 +424,7 @@ class ClassicCity:
         city = cls(Path(f"{name.lower().replace(' ', '_')}.cty"), bytes(data), grid)
         city.name = name
         city.city_time = 0
-        city.funds = 20_000
+        city.funds = START_FUNDS[level]
         city.tax_rate = 7
         city.road_percent = city.fire_percent = city.police_percent = 1.0
         city.auto_budget = True
@@ -444,11 +455,13 @@ class ClassicCity:
     @property
     def zone_population(self) -> dict[str, int]:
         population = {"residential": 0, "commercial": 0, "industrial": 0}
-        for row in self.grid:
-            for value in row:
+        for y, row in enumerate(self.grid):
+            for x, value in enumerate(row):
                 if not value & ZONE_BIT:
                     continue
                 decoded = self._decode_zone_population(self.tile_id(value))
+                if decoded == ("residential", 0):  # an empty lot can have single houses
+                    decoded = "residential", self._count_houses(x, y)
                 if decoded is not None:
                     kind, residents = decoded
                     population[kind] += residents
@@ -472,6 +485,10 @@ class ClassicCity:
             density = ((tile_id - 625) // 9) % 4 + 1
             return "industrial", density
         return None
+
+    def _count_houses(self, x: int, y: int) -> int:
+        from .classic_zones import free_pop
+        return free_pop(self, x, y)
 
     @property
     def tool_order(self) -> tuple[CityTool, ...]:
@@ -497,7 +514,7 @@ class ClassicCity:
 
     @staticmethod
     def _neutralize_road(tile_id: int) -> int:
-        """Remove road connection bits, returning base road tile."""
+        """C neutralizeRoad: the same piece of road without its traffic."""
         if 64 <= tile_id <= 207:
             return (tile_id & 0x000F) + 64
         return tile_id
@@ -516,7 +533,16 @@ class ClassicCity:
         struct.pack_into(">h", data, HISTORY_BYTES + 10, self.res_valve)
         struct.pack_into(">h", data, HISTORY_BYTES + 12, self.com_valve)
         struct.pack_into(">h", data, HISTORY_BYTES + 14, self.ind_valve)
-        struct.pack_into(">h", data, HISTORY_BYTES + 106, int(self.auto_budget))
+        for index, value in (
+            (2, self._census_work["residential"]), (3, self._census_work["commercial"]),
+            (4, self._census_work["industrial"]), (10, self.crime_ramp), (11, self.pollution_ramp),
+            (12, self.maps.land_value_average), (13, self.maps.crime_average),
+            (14, self.maps.pollution_average), (15, self.game_level),
+            (16, CITY_CLASSES.index(self.city_class)), (17, self.city_score),
+            (52, int(self.auto_bulldoze)), (53, int(self.auto_budget)),
+            (54, int(self.auto_goto)), (55, int(self.enable_sound)),
+        ):
+            struct.pack_into(">h", data, HISTORY_BYTES + index * 2, max(-32_768, min(32_767, value)))
         self._write_funding_percent(data, 58, self.police_percent)
         self._write_funding_percent(data, 60, self.fire_percent)
         self._write_funding_percent(data, 62, self.road_percent)
@@ -541,10 +567,11 @@ class ClassicCity:
             # C clearCensus: every per-cycle count starts again from zero.
             self._census_work = {"residential": 0, "commercial": 0, "industrial": 0}
             self.fire_pop = self.coal_power_pop = self.nuclear_power_pop = 0
-            self.powered_zone_count = self.unpowered_zone_count = 0
+            self.zone_counts = {"residential": 0, "commercial": 0, "industrial": 0}
             self.fire_station_pop = self.police_station_pop = 0
             self.stadium_pop = self.airport_pop = self.seaport_pop = 0
             self.hospital_pop = self.church_pop = 0
+            self.maps.clear_station_maps()
         elif 1 <= phase <= 8:
             start_x = (phase - 1) * (MAP_WIDTH // 8)
             end_x = phase * (MAP_WIDTH // 8)
@@ -556,14 +583,21 @@ class ClassicCity:
             if self.city_time % 4 == 0:
                 self.last_census = self._census_work.copy()
                 self._record_monthly_history()
+                from .classic_zones import update_needs
+                update_needs(self)
             if self.city_time % 48 == 0:
                 self._collect_tax()
                 city_evaluation(self)
-            from .classic_zones import update_needs
-            update_needs(self)
+            elif self._initial_evaluation:
+                # C runs it on the first tick; here the first complete count is needed.
+                self.recalculate_budget_funds()
+                city_evaluation(self)
+            self._initial_evaluation = False
         elif phase == 11:
             self.recompute_power()
         elif phase == 10:
+            if self.sim_cycle % 5 == 0:
+                self.maps.dec_rate_of_growth()
             self.maps.decay_traffic()
             from .classic_zones import update_caps
             update_caps(self)
@@ -595,11 +629,77 @@ class ClassicCity:
                         self.fire_pop += 1
                         if self.random.randrange(4) == 0:
                             self._do_fire(x, y)
-                    elif TINYEXP <= tile_id <= LASTTINYEXP:
-                        # AniRubble cleanup: animated rubble becomes debris
+                    elif ROAD_FIRST <= tile_id < C_POWER_BASE:
+                        self._do_road(x, y, value)
+                    elif RAIL_FIRST <= tile_id < RESBASE:
+                        self._do_rail(x, y, value)
+                    elif SOMETINYEXP <= tile_id <= LASTTINYEXP:
+                        # The explosion drawing has ended: the debris becomes rubble.
                         row[x] = self._random_rubble()
                     continue
                 # Zone census is taken while zones grow (classic_zones.do_zone), as in C.
+
+    def _wears_out(self, value: int) -> bool:
+        """C doRoad / doRail: a road or rail that is not funded breaks up now and then."""
+        return (
+            self.road_effect < 30
+            and self.random.randrange(512) == 0
+            and not value & CONDUCTIVE_BIT
+            and self.road_effect < self.random.randrange(32)
+        )
+
+    def _do_rail(self, x: int, y: int, value: int) -> None:
+        """C doRail: wear (the trains are created in classic_sprites.scan_columns)."""
+        if self._wears_out(value):
+            self._infrastructure_underlay.pop((x, y), None)
+            over_water = self.tile_id(value) < LAND_RAIL_FIRST
+            self.grid[y][x] = RIVER if over_water else self._random_rubble()
+
+    def _do_road(self, x: int, y: int, value: int) -> None:
+        """C doRoad: wear, drawbridges, and cars drawn according to the traffic."""
+        tile_id = self.tile_id(value)
+        if self._wears_out(value):
+            self._infrastructure_underlay.pop((x, y), None)
+            over_water = tile_id & 15 < 2 or tile_id & 15 == 15
+            self.grid[y][x] = RIVER if over_water else self._random_rubble()
+            return
+        if not value & BURN_BIT and self._do_bridge(x, y, tile_id):
+            return
+        current = 0 if tile_id < TRAFFIC_TILES[1] else 1 if tile_id < HTRF_BASE else 2
+        density = self.maps.value_at_world("traffic", x, y) >> 6
+        density = density - 1 if density > 1 else density
+        if density != current:
+            flags = value & ~TILE_MASK & ~ANIMATION_BIT
+            if density:
+                flags |= ANIMATION_BIT
+            self.grid[y][x] = (tile_id & 15) + TRAFFIC_TILES[density] | flags
+
+    def _do_bridge(self, x: int, y: int, tile_id: int) -> bool:
+        """C doBridge: open for a ship that comes near, close when it is far away."""
+        if tile_id in (BRWV, BRWH):
+            if self.random.randrange(4) == 0 and self.sprites.ship_distance(x, y) > 340:
+                pieces = VERTICAL_DRAWBRIDGE if tile_id == BRWV else HORIZONTAL_DRAWBRIDGE
+                for dx, dy, opened, closed in pieces:
+                    xx, yy = x + dx, y + dy
+                    if self.in_bounds(xx, yy) and self.tile_id(self.grid[yy][xx]) == self.tile_id(opened):
+                        self.grid[yy][xx] = closed
+            return True
+
+        if self.sprites.ship_distance(x, y) >= 300 and self.random.randrange(8) != 0:
+            return False
+        if tile_id & 1:
+            pieces, side = VERTICAL_DRAWBRIDGE, (x + 1, y)
+        else:
+            pieces, side = HORIZONTAL_DRAWBRIDGE, (x, y - 1)
+        if not self.in_bounds(*side) or self.grid[side[1]][side[0]] != CHANNEL:
+            return False
+        for dx, dy, opened, closed in pieces:
+            xx, yy = x + dx, y + dy
+            if self.in_bounds(xx, yy):
+                value = self.grid[yy][xx]
+                if value == CHANNEL or value & 15 == closed & 15:
+                    self.grid[yy][xx] = opened
+        return True
 
     def _take_budget_census(self) -> None:
         """Keep the finished counts of this cycle: the live ones restart from zero every cycle."""
@@ -624,8 +724,18 @@ class ClassicCity:
         residential_units = population["residential"] // 8
         total_pop = residential_units + population["commercial"] + population["industrial"]
         self.budget_population_units = total_pop
-        # C doRoad/doRail: every road tile counts 1, a bridge (no BURN bit) counts 4 more,
-        # heavy traffic counts 1 more; rail tiles count 1.
+        self.road_total, self.rail_total = road_total, rail_total = self.count_networks()
+        self.police_fund = population["police_stations"] * 100
+        self.fire_fund = population["fire_stations"] * 100
+        road_level = (0.7, 0.9, 1.2)[self.game_level]
+        tax_level = (1.4, 1.2, 0.8)[self.game_level]
+        self.road_fund = int((road_total + rail_total * 2) * road_level)
+        self.tax_fund = int(((total_pop * self.maps.land_value_average) // 120) * self.tax_rate * tax_level)
+        self.last_tax_income = self.tax_fund
+
+    def count_networks(self) -> tuple[int, int]:
+        """C roadTotal and railTotal: every road tile counts 1, a bridge (no BURN bit) counts
+        4 more and heavy traffic 1 more; rail tiles count 1."""
         road_total = 0
         rail_total = 0
         for row in self.grid:
@@ -639,15 +749,7 @@ class ClassicCity:
                         road_total += 1
                 elif RAIL_FIRST <= tile <= RAIL_LAST:
                     rail_total += 1
-        self.road_total = road_total
-        self.rail_total = rail_total
-        self.police_fund = population["police_stations"] * 100
-        self.fire_fund = population["fire_stations"] * 100
-        road_level = (0.7, 0.9, 1.2)[self.game_level]
-        tax_level = (1.4, 1.2, 0.8)[self.game_level]
-        self.road_fund = int((road_total + rail_total * 2) * road_level)
-        self.tax_fund = int(((total_pop * self.maps.land_value_average) // 120) * self.tax_rate * tax_level)
-        self.last_tax_income = self.tax_fund
+        return road_total, rail_total
 
     def _collect_tax(self) -> None:
         self._take_budget_census()
@@ -722,6 +824,7 @@ class ClassicCity:
         commercial = population["commercial"]
         industrial = population["industrial"]
         normalized_residential = residential / 8.0
+        self.total_pop = int(normalized_residential + commercial + industrial)
 
         residential_history = self._history_value(0, 1)
         commercial_history = self._history_value(1, 1)
@@ -770,14 +873,17 @@ class ClassicCity:
         self._history_arrays[0][0] = residential_units
         self._history_arrays[1][0] = population["commercial"]
         self._history_arrays[2][0] = population["industrial"]
-        self._history_arrays[3][0] = min(255, self.maps.crime_average)
-        self._history_arrays[4][0] = min(255, self.maps.pollution_average)
-        self._history_arrays[5][0] = min(255, max(0, 128 + self.cash_flow // 20))
+        # C take10Census: the crime and pollution graphs follow the average a quarter at a time.
+        self.crime_ramp += int((self.maps.crime_average - self.crime_ramp) / 4)
+        self.pollution_ramp += int((self.maps.pollution_average - self.pollution_ramp) / 4)
+        self._history_arrays[3][0] = min(255, self.crime_ramp)
+        self._history_arrays[4][0] = min(255, self.pollution_ramp)
+        self._history_arrays[5][0] = min(255, max(0, 128 + int(self.cash_flow / 20)))
 
         if self.city_time % 48 == 0:
             for history_index in range(6):
                 for index in range(238, 119, -1):
-                    self._history_arrays[history_index][index] = self._history_arrays[history_index][index - 1]
+                    self._history_arrays[history_index][index + 1] = self._history_arrays[history_index][index]
                 self._history_arrays[history_index][120] = self._history_arrays[history_index][0]
 
     def history_series(self, name: str, long_term: bool = False) -> list[int]:
@@ -832,35 +938,15 @@ class ClassicCity:
         return result
 
     def query(self, x: int, y: int) -> ToolResult:
+        """C queryTool: the kind of tile; zone_status gives the ratings of the place."""
+        from .classic_messages import tile_group_name
+
         tile_id = self.tile_id(self.tile(x, y))
-        if 240 <= tile_id <= 404:
-            decoded = self.zone_population
-            category = f"Residential population: {decoded['residential']}"
-        elif 423 <= tile_id <= 609:
-            category = f"Commercial population: {self.zone_population['commercial']}"
-        elif 612 <= tile_id <= 692:
-            category = f"Industrial population: {self.zone_population['industrial']}"
-        elif 745 <= tile_id <= 760:
-            category = "Coal power plant"
-        elif 811 <= tile_id <= 826:
-            category = "Nuclear power plant"
-        elif 709 <= tile_id <= 744:
-            category = "Airport"
-        elif 693 <= tile_id <= 708:
-            category = "Seaport"
-        elif 761 <= tile_id <= 769:
-            category = "Fire department"
-        elif 770 <= tile_id <= 778:
-            category = "Police department"
-        elif 779 <= tile_id <= 794:
-            category = "Stadium"
-        elif 64 <= tile_id <= 206:
-            category = "Road"
-        elif 208 <= tile_id <= 222:
-            category = "Power line"
-        else:
-            category = "Terrain or clear tile"
-        return ToolResult(True, f"{category} | Tile {tile_id} at {x},{y}")
+        return ToolResult(True, f"{tile_group_name(tile_id)} | Tile {tile_id} at {x},{y}")
+
+    def zone_status(self, x: int, y: int) -> list[tuple[str, str]]:
+        from .classic_messages import zone_status
+        return zone_status(self, x, y)
 
     def _build(self, tool: CityTool, x: int, y: int, spec: ToolSpec) -> ToolResult:
         left, top = x - 1, y - 1
@@ -871,13 +957,13 @@ class ClassicCity:
             for row in range(top, top + spec.size)
             for column in range(left, left + spec.size)
         ]
-        if any(not self._is_buildable_ground(self.tile_id(value)) for value in footprint):
+        if any(value & TILE_MASK != DIRT and not self._clears_for_building(self.tile_id(value)) for value in footprint):
             return ToolResult(False, "Clear the site first with the bulldozer.")
         # C prepareBuildingSite: every tile the auto-bulldozer clears costs $1 more.
         cost = spec.cost + sum(
             TOOL_SPECS[CityTool.BULLDOZER].cost
             for value in footprint
-            if self._is_auto_dozable(self.tile_id(value))
+            if self.tile_id(value) != DIRT
         )
         if self.funds < cost:
             return ToolResult(False, "Not enough funds.")
@@ -892,6 +978,8 @@ class ClassicCity:
                     value |= ANIMATION_BIT
                 self.grid[top + dy][left + dx] = value
                 self.mop_grid[top + dy][left + dx] = 0
+                self._infrastructure_underlay.pop((left + dx, top + dy), None)
+        self._refresh_border(left, top, spec.size)
         self.funds -= cost
         self.last_message = f"{spec.label} built for ${cost:,}"
         return ToolResult(True, self.last_message, cost)
@@ -901,7 +989,7 @@ class ClassicCity:
         current_id = self.tile_id(current_value)
         cost = TOOL_SPECS[CityTool.ROAD].cost
         crossing_id = None
-        if self._is_buildable_ground(current_id):
+        if self._is_network_ground(current_value):
             if current_id != DIRT:
                 cost += TOOL_SPECS[CityTool.BULLDOZER].cost  # C connectTile auto-bulldoze
         elif RIVER <= current_id <= WATER_HIGH_TILE:
@@ -934,9 +1022,12 @@ class ClassicCity:
         elif POWER_FIRST <= current_id <= POWER_LAST:
             if self.funds < cost:
                 return ToolResult(False, "Not enough funds.")
-            self.grid[y][x] = VERTICAL_ROAD_POWER | CONDUCTIVE_BIT | BURN_BIT | BULLDOZE_BIT
+            # C layRoad: the road crosses the line at a right angle.
+            crossing = HORIZONTAL_ROAD_POWER if current_id == VERTICAL_POWER else VERTICAL_ROAD_POWER
+            self.grid[y][x] = crossing | CONDUCTIVE_BIT | BURN_BIT | BULLDOZE_BIT
             self.funds -= cost
             self._refresh_roads(x, y)
+            self._refresh_wires(x, y)
             return ToolResult(True, f"Road laid for ${cost}.", cost)
         else:
             return ToolResult(False, "That tile cannot be replaced by a road.")
@@ -962,12 +1053,14 @@ class ClassicCity:
         cost = TOOL_SPECS[CityTool.WIRE].cost
         if POWER_FIRST <= current_id <= POWER_LAST:
             return ToolResult(False, "There is already a power line here.")
-        if current_id in (ROAD_TILE, ROAD_TILE + 1):
+        road_id = self._neutralize_road(current_id)
+        if road_id in (ROAD_TILE, ROAD_TILE + 1):
             if self.funds < cost:
                 return ToolResult(False, "Not enough funds.")
-            tile_id = HORIZONTAL_ROAD_POWER if current_id == ROAD_TILE else VERTICAL_ROAD_POWER
+            tile_id = HORIZONTAL_ROAD_POWER if road_id == ROAD_TILE else VERTICAL_ROAD_POWER
             self.grid[y][x] = tile_id | CONDUCTIVE_BIT | BURN_BIT | BULLDOZE_BIT
             self.funds -= cost
+            self._refresh_wires(x, y)
             return ToolResult(True, f"Power line laid for ${cost}.", cost)
         if current_id == LAND_RAIL_FIRST:
             crossing_id = 221
@@ -986,7 +1079,7 @@ class ClassicCity:
             return ToolResult(True, f"Power line laid across rail for ${cost}.", cost)
 
         # Water tiles (RIVER=2, REDGE=3, CHANNEL=4, and edge tiles 5-20)
-        if RIVER <= current_id <= WATER_HIGH_TILE:
+        if RIVER <= current_id <= WATER_HIGH_TILE and not self._is_network_ground(current_value):
             cost = 25
             if self.funds < cost:
                 return ToolResult(False, "Not enough funds.")
@@ -1019,7 +1112,7 @@ class ClassicCity:
 
             return ToolResult(False, "Power line over water needs a connected power line on one bank.")
 
-        if not self._is_buildable_ground(current_id):
+        if not self._is_network_ground(current_value):
             return ToolResult(False, "Power lines need a clear tile.")
         if current_id != DIRT:
             cost += TOOL_SPECS[CityTool.BULLDOZER].cost  # C connectTile auto-bulldoze
@@ -1036,7 +1129,8 @@ class ClassicCity:
         cost = TOOL_SPECS[CityTool.RAIL].cost
         flags = BURN_BIT | BULLDOZE_BIT
 
-        if self._is_buildable_ground(current_id):
+        road_id = self._neutralize_road(current_id)
+        if self._is_network_ground(current_value):
             tile_id = LAND_RAIL_FIRST + 1 if axis == "vertical" else LAND_RAIL_FIRST
             if current_id != DIRT:
                 cost += TOOL_SPECS[CityTool.BULLDOZER].cost  # C connectTile auto-bulldoze
@@ -1058,15 +1152,15 @@ class ClassicCity:
         elif current_id == VERTICAL_POWER:
             tile_id = 221
             flags |= CONDUCTIVE_BIT
-        elif current_id in (66, 67):
-            expected_rail = 0b0101 if current_id == 66 else 0b1010
-            expected_axis = "vertical" if current_id == 66 else "horizontal"
+        elif road_id in (66, 67):
+            expected_rail = 0b0101 if road_id == 66 else 0b1010
+            expected_axis = "vertical" if road_id == 66 else "horizontal"
             if axis is not None and axis != expected_axis:
                 return ToolResult(False, "Rail crossing would change the existing rail direction.")
             rail_mask = self._neighbor_connection_mask(x, y, RAIL_DIRECTION_MASKS)
             if rail_mask & ~expected_rail:
                 return ToolResult(False, "Rail crossing would change the existing rail direction.")
-            if current_id == 66:
+            if road_id == 66:
                 tile_id = VERTICAL_RAIL_ROAD
             else:
                 tile_id = HORIZONTAL_RAIL_ROAD
@@ -1091,7 +1185,8 @@ class ClassicCity:
         cost = TOOL_SPECS[CityTool.PARK].cost
         if self.funds < cost:
             return ToolResult(False, "Not enough funds.")
-        tile_id = self.random.choice((40, 41, 42, 43))
+        choice = self.get_random(4)  # C putDownPark: one park in five is a fountain
+        tile_id = FOUNTAIN | ANIMATION_BIT if choice == 4 else 40 + choice
         self.grid[y][x] = tile_id | BURN_BIT | BULLDOZE_BIT
         self.funds -= cost
         return ToolResult(True, f"Park planted for ${cost}.", cost)
@@ -1117,9 +1212,13 @@ class ClassicCity:
         if size:
             # C++ putRubble: creates animated rubble that becomes debris
             self._put_rubble(center_x - 1, center_y - 1, size, do_animation=True)
+            for sound, sizes in (("ExplosionHigh", (3, 6)), ("ExplosionLow", (4, 6))):
+                if size in sizes:
+                    self.make_sound(sound)
         elif value & BULLDOZE_BIT:
             underlay = self._infrastructure_underlay.pop((x, y), None)
-            if underlay is not None:
+            piece = self._neutralize_road(tile_id)  # a bridge keeps its number under the traffic
+            if underlay is not None and self._covers_something(piece):
                 self.grid[y][x] = underlay
             elif tile_id == HORIZONTAL_RAIL_ROAD:
                 self.grid[y][x] = LAND_RAIL_FIRST | BURN_BIT | BULLDOZE_BIT
@@ -1129,9 +1228,14 @@ class ClassicCity:
                 self.grid[y][x] = LAND_RAIL_FIRST | BURN_BIT | BULLDOZE_BIT
             elif tile_id == 222:
                 self.grid[y][x] = LAND_RAIL_FIRST + 1 | BURN_BIT | BULLDOZE_BIT
-            elif 2 <= tile_id <= 20 or tile_id in (HORIZONTAL_BRIDGE, VERTICAL_BRIDGE, HORIZONTAL_RAIL_BRIDGE, VERTICAL_RAIL_BRIDGE):
+            elif piece in (
+                HORIZONTAL_BRIDGE, VERTICAL_BRIDGE, BRWH, *HBRDG, *VBRDG, HPOWER, VPOWER,
+                HORIZONTAL_RAIL_BRIDGE, VERTICAL_RAIL_BRIDGE,
+            ):
                 self.grid[y][x] = RIVER
-            else:
+            else:  # C layDoze: everything else becomes land, the shore too
+                if RIVER <= tile_id <= CHANNEL:
+                    cost += 5
                 self.grid[y][x] = DIRT
         elif is_building:
             # Loose piece of a building that is gone. C refuses it (no BULLBIT), which
@@ -1145,8 +1249,17 @@ class ClassicCity:
         self._refresh_rails(x, y)
         self._refresh_wires(x, y)
         self.funds -= cost
-        self.last_message = "Tile cleared for $1"
+        self.last_message = f"Tile cleared for ${cost}"
         return ToolResult(True, self.last_message, cost)
+
+    @staticmethod
+    def _covers_something(piece: int) -> bool:
+        """Bridges and crossings: the tiles that were laid over something worth restoring."""
+        return (
+            piece in (HORIZONTAL_BRIDGE, VERTICAL_BRIDGE, BRWH, *HBRDG, *VBRDG)
+            or piece in (221, 222, HORIZONTAL_RAIL_BRIDGE, VERTICAL_RAIL_BRIDGE)
+            or piece in (HORIZONTAL_RAIL_ROAD, VERTICAL_RAIL_ROAD)
+        )
 
     def _grow_zones(self, start_x: int = 0, end_x: int = MAP_WIDTH) -> None:
         """Zone growth for the given columns: see classic_zones.py (port of zone.cpp)."""
@@ -1179,7 +1292,7 @@ class ClassicCity:
                 rate = 2
             if coverage > 100:
                 rate = 1
-        if self.random.randrange(rate) == 0:
+        if self.get_random(rate) == 0:
             self.grid[y][x] = self._random_rubble()
 
     def _fire_zone(self, x: int, y: int, value: int) -> None:
@@ -1200,6 +1313,10 @@ class ClassicCity:
                 if self.tile_id(self.grid[ny][nx]) >= ROAD_FIRST:
                     self.grid[ny][nx] |= BULLDOZE_BIT
 
+    def get_random(self, limit: int) -> int:
+        """C getRandom: a random number from 0 to limit, both included."""
+        return self.random.randrange(limit + 1)
+
     def _random_fire(self) -> int:
         return (FIRE_FIRST + self.random.randrange(8)) | ANIMATION_BIT
 
@@ -1216,7 +1333,7 @@ class ClassicCity:
                 if tile_id != RADIOACTIVE_FIRST and tile_id != DIRT:
                     # C++: doAnimation ? (TINYEXP + getRandom(2)) : SOMETINYEXP
                     if do_animation:
-                        tile = TINYEXP + self.random.randrange(2)  # 860-861
+                        tile = TINYEXP + self.get_random(2)  # 860-862
                         flags = ANIMBIT | BULLDOZE_BIT
                     else:
                         tile = 864  # SOMETINYEXP
@@ -1250,10 +1367,10 @@ class ClassicCity:
         self.grid[y][x] |= ZONE_BIT | POWER_BIT
 
     def _do_airport(self, x: int, y: int) -> None:
-        if self.random.randrange(5) == 0:
+        if self.get_random(5) == 0:
             self.sprites.generate_plane(self, x, y)
             return
-        if self.random.randrange(12) == 0:
+        if self.get_random(12) == 0:
             self.sprites.generate_copter(self, x, y)
 
     def _coal_smoke(self, x: int, y: int) -> None:
@@ -1273,8 +1390,8 @@ class ClassicCity:
                 if self.in_bounds(mx, my):
                     self.grid[my][mx] = self._random_fire()
         for _ in range(200):
-            rx = x - 20 + self.random.randrange(40)
-            ry = y - 15 + self.random.randrange(30)
+            rx = x - 20 + self.get_random(40)
+            ry = y - 15 + self.get_random(30)
             if not self.in_bounds(rx, ry):
                 continue
             value = self.grid[ry][rx]
@@ -1283,6 +1400,8 @@ class ClassicCity:
             if (value & BURN_BIT) or value == DIRT:
                 self.grid[ry][rx] = RADIOACTIVE_FIRST
         self._report("Nuclear meltdown!", x, y)
+        for sound in ("ExplosionHigh", "ExplosionLow", "Siren"):
+            self.make_sound(sound)
 
     def _do_special_zone(self, x: int, y: int, value: int) -> None:
         """Per-tick behaviour of powered buildings (stations, plants, venues)."""
@@ -1295,7 +1414,7 @@ class ClassicCity:
                 self._repair_zone(x, y, POWER_PLANT_TILE, 4)
             self._coal_smoke(x, y)
         elif tile_id == NUCLEAR_PLANT_TILE:
-            if self.enable_disasters and self.random.randrange(
+            if self.enable_disasters and self.get_random(
                 MELTDOWN_TABLE[self.game_level]
             ) == 0:
                 self._do_meltdown(x, y)
@@ -1307,28 +1426,12 @@ class ClassicCity:
             self.fire_station_pop += 1
             if (self.city_time & 7) == 0:
                 self._repair_zone(x, y, FIRE_STATION_TILE, 3)
-            effect = self.fire_effect if power_on else self.fire_effect // 2
-            road = self._find_perimeter_road(x, y)
-            if road is None:
-                effect //= 2
-                road = (x, y)
-            self.maps.station_set(
-                "fire_station", road[0], road[1],
-                self.maps.station_get("fire_station", road[0], road[1]) + effect,
-            )
+            self._add_station_effect("fire_station", x, y, self.fire_effect, power_on)
         elif tile_id == POLICE_STATION_TILE:
             self.police_station_pop += 1
             if (self.city_time & 7) == 0:
                 self._repair_zone(x, y, POLICE_STATION_TILE, 3)
-            effect = self.police_effect if power_on else self.police_effect // 2
-            road = self._find_perimeter_road(x, y)
-            if road is None:
-                effect //= 2
-                road = (x, y)
-            self.maps.station_set(
-                "police_station", road[0], road[1],
-                self.maps.station_get("police_station", road[0], road[1]) + effect,
-            )
+            self._add_station_effect("police_station", x, y, self.police_effect, power_on)
         elif tile_id == STADIUM_TILE:
             self.stadium_pop += 1
             if (self.city_time & 15) == 0:
@@ -1364,6 +1467,30 @@ class ClassicCity:
             if power_on and not self.sprites._has("ship"):
                 self.sprites.generate_ship(self)
 
+    def _add_station_effect(self, layer: str, x: int, y: int, effect: int, power_on: bool) -> None:
+        """C doSpecialZone: a station works at half strength without power, and again without road."""
+        if not power_on:
+            effect //= 2
+        road = self._find_perimeter_road(x, y)
+        if road is None:
+            effect //= 2
+            road = (x, y)
+        self.maps.station_set(layer, *road, self.maps.station_get(layer, *road) + effect)
+
+    def _place_station_effects(self) -> None:
+        """C doSimInit: a city that has just been loaded already has its police and firemen."""
+        self.maps.clear_station_maps()
+        for y, row in enumerate(self.grid):
+            for x, value in enumerate(row):
+                if not value & ZONE_BIT:
+                    continue
+                tile_id = self.tile_id(value)
+                power_on = bool(value & POWER_BIT)
+                if tile_id == FIRE_STATION_TILE:
+                    self._add_station_effect("fire_station", x, y, self.fire_effect, power_on)
+                elif tile_id == POLICE_STATION_TILE:
+                    self._add_station_effect("police_station", x, y, self.police_effect, power_on)
+
     def _make_meltdown(self) -> None:
         for x in range(MAP_WIDTH - 1):
             for y in range(MAP_HEIGHT - 1):
@@ -1372,11 +1499,15 @@ class ClassicCity:
                     return
 
     def _send_messages(self) -> None:
-        """C sendMessages: count down to a scenario's judgement, then score it."""
+        """C sendMessages: the scenario's judgement, growth news and advice."""
+        from .classic_messages import check_growth, send_advice
+
         if self.scenario != SC_NONE and self.score_type != SC_NONE and self.score_wait > 0:
             self.score_wait -= 1
             if self.score_wait == 0:
                 self._score_scenario(self.score_type)
+        check_growth(self)
+        send_advice(self)
 
     def _score_scenario(self, scenario: int) -> None:
         """C doScenarioScore: the win condition of each scenario; a loss ends the game."""
@@ -1397,22 +1528,28 @@ class ClassicCity:
         self.scenario_result = "won"
 
     def _report(self, message: str, x: int | None = None, y: int | None = None) -> None:
-        """Show a disaster message in the UI (C++ sendMessage), optionally at a tile."""
+        """Show a message in the UI (C++ sendMessage), optionally at a tile."""
         self.last_message = message
         self.pending_messages.append(message)
         if x is not None and y is not None:
             self.focus_request = (x, y)
+
+    def make_sound(self, name: str) -> None:
+        """C makeSound: queue one of assets/sounds for the interface to play."""
+        self.pending_sounds.append(name)
 
     def sight_monster(self) -> None:
         """C++ makeMonster + MESSAGE_MONSTER_SIGHTED: the view jumps to the monster."""
         monster = self.sprites.generate_monster(self)
         x, y = int(monster.x // 16), int(monster.y // 16)
         self._report("Monster sighted.", x + 5, y)
+        self.make_sound("Monster")
 
     def sight_tornado(self) -> None:
         """C++ makeTornado + MESSAGE_TORNADO_SIGHTED."""
         tornado = self.sprites.generate_tornado(self)
         self._report("Tornado sighted.", int(tornado.x // 16) + 3, int(tornado.y // 16) + 2)
+        self.make_sound("Siren")
 
     def _do_disasters(self) -> None:
         """Port of Micropolis::doDisasters, run once per city cycle (phase 15)."""
@@ -1423,10 +1560,9 @@ class ClassicCity:
         if not self.enable_disasters:
             return
         # C++ getRandom(DisChance[level]) == 0 means "a disaster happens this cycle".
-        if self.random.randrange(DISASTER_CHANCE[self.game_level]) != 0:
+        if self.get_random(DISASTER_CHANCE[self.game_level]) != 0:
             return
-        # getRandom(8) yields 0..7, so the original's "case 8" is unreachable.
-        roll = self.random.randrange(8)
+        roll = self.get_random(8)
         if roll in (0, 1):
             self._set_fire()
         elif roll in (2, 3):
@@ -1437,7 +1573,7 @@ class ClassicCity:
             self.sight_tornado()
         elif roll == 6:
             self._make_earthquake()
-        elif roll == 7 and self.maps.pollution_average > 60:
+        elif roll in (7, 8) and self.maps.pollution_average > 60:
             self.sight_monster()
 
     def _scenario_disaster(self) -> None:
@@ -1461,21 +1597,24 @@ class ClassicCity:
     def _make_fire_bombs(self) -> None:
         """C++ makeFireBombs: two or three bombs at random places."""
         for _ in range(2 + self.random.randrange(2)):
-            x = self.random.randrange(MAP_WIDTH - 1)
-            y = self.random.randrange(MAP_HEIGHT - 1)
+            x = self.get_random(MAP_WIDTH - 1)
+            y = self.get_random(MAP_HEIGHT - 1)
             self.sprites.generate_explosion(x, y)
             self._report("Firebombing reported.", x, y)
+            self.make_sound("ExplosionLow")
+            self.make_sound("Siren")
 
     def _set_fire(self) -> None:
         """Port of Micropolis::setFire: ignite one random non-zone building tile."""
-        x = self.random.randrange(MAP_WIDTH - 1)
-        y = self.random.randrange(MAP_HEIGHT - 1)
+        x = self.get_random(MAP_WIDTH - 1)
+        y = self.get_random(MAP_HEIGHT - 1)
         value = self.grid[y][x]
         if value & ZONE_BIT:
             return
         if HOUSE < (value & TILE_MASK) < LASTZONE:
             self.grid[y][x] = self._random_fire()
-            self._report("Fire reported.")
+            self._report("Fire reported.", x, y)
+            self.make_sound("Siren")
 
     @staticmethod
     def _vulnerable(value: int) -> bool:
@@ -1484,25 +1623,26 @@ class ClassicCity:
         return RESBASE <= tile <= LASTZONE and not (value & ZONE_BIT)
 
     def _make_earthquake(self) -> None:
-        strength = self.random.randrange(700) + 300
+        strength = self.get_random(700) + 300
         for z in range(strength):
-            x = self.random.randrange(MAP_WIDTH - 1)
-            y = self.random.randrange(MAP_HEIGHT - 1)
+            x = self.get_random(MAP_WIDTH - 1)
+            y = self.get_random(MAP_HEIGHT - 1)
             if self._vulnerable(self.grid[y][x]):
                 # 3 of 4 hits leave rubble, 1 of 4 starts a fire (C++ uses z & 3).
                 if (z & 3) != 0:
                     self.grid[y][x] = self._random_rubble()
                 else:
                     self.grid[y][x] = self._random_fire()
-        self._report("Earthquake!")
+        self._report("Earthquake!", *self.maps.city_center)
+        self.make_sound("Siren")
 
     def _make_flood(self) -> None:
         """Port of Micropolis::makeFlood: start a flood on dirt next to a river edge."""
         dxs = (0, 1, 0, -1)
         dys = (-1, 0, 1, 0)
         for _ in range(300):
-            x = self.random.randrange(MAP_WIDTH - 1)
-            y = self.random.randrange(MAP_HEIGHT - 1)
+            x = self.get_random(MAP_WIDTH - 1)
+            y = self.get_random(MAP_HEIGHT - 1)
             if CHANNEL < self.tile_id(self.grid[y][x]) <= WATER_HIGH:  # river edge
                 for dx, dy in zip(dxs, dys):
                     xx, yy = x + dx, y + dy
@@ -1511,7 +1651,7 @@ class ClassicCity:
                         if value == DIRT or (value & (BULLDOZE_BIT | BURN_BIT)) == (BULLDOZE_BIT | BURN_BIT):
                             self.grid[yy][xx] = FLOOD_FIRST
                             self.flood_count = 30
-                            self._report("Flooding reported.")
+                            self._report("Flooding reported.", xx, yy)
                             return
 
     def _do_flood(self, x: int, y: int) -> None:
@@ -1530,21 +1670,22 @@ class ClassicCity:
                 if (value & BURN_BIT) == BURN_BIT or value == DIRT or WOODS5 <= tile < FLOOD_FIRST:
                     if value & ZONE_BIT:
                         self._fire_zone(xx, yy, value)
-                    self.grid[yy][xx] = FLOOD_FIRST + self.random.randrange(2)
+                    self.grid[yy][xx] = FLOOD_FIRST + self.get_random(2)
         elif self.random.randrange(16) == 0:  # flood over: 1/16 chance to dry out
             self.grid[y][x] = DIRT
 
     def make_fire(self) -> None:
         """Port of Micropolis::makeFire (menu action): try 40 random burnable tiles."""
         for _ in range(40):
-            x = self.random.randrange(MAP_WIDTH - 1)
-            y = self.random.randrange(MAP_HEIGHT - 1)
+            x = self.get_random(MAP_WIDTH - 1)
+            y = self.get_random(MAP_HEIGHT - 1)
             value = self.grid[y][x]
             if (value & ZONE_BIT) or not (value & BURN_BIT):
                 continue
             if 21 < (value & TILE_MASK) < LASTZONE:
                 self.grid[y][x] = self._random_fire()
-                self._report("Fire reported.")
+                self._report("Fire reported.", x, y)
+                self.make_sound("Siren")
                 return
 
     def recompute_power(self) -> set[tuple[int, int]]:
@@ -1869,7 +2010,7 @@ class ClassicCity:
             nx, ny = x + dx, y + dy
             if not self.in_bounds(nx, ny):
                 continue
-            neighbor = self.tile_id(self.grid[ny][nx])
+            neighbor = self._neutralize_road(self.tile_id(self.grid[ny][nx]))
             if direction_masks.get(neighbor, 0) & opposites[bit]:
                 mask |= bit
         return mask
@@ -1878,8 +2019,8 @@ class ClassicCity:
         for ny in range(max(0, y - 1), min(MAP_HEIGHT, y + 2)):
             for nx in range(max(0, x - 1), min(MAP_WIDTH, x + 2)):
                 value = self.grid[ny][nx]
-                tile_id = self.tile_id(value)
-                if not self._is_road(tile_id) or tile_id in (64, 65, 77, 78):
+                tile_id = self._neutralize_road(self.tile_id(value))
+                if not ROAD_TILE <= tile_id <= 76:  # C fixSingle: ROADS to INTERSECTION
                     continue
                 mask = 0
                 for bit, (dx, dy) in zip((1, 2, 4, 8), ((0, -1), (1, 0), (0, 1), (-1, 0))):
@@ -1888,10 +2029,11 @@ class ClassicCity:
                         continue
                     if self._connects_road(self.tile_id(self.grid[ay][ax]), bit):
                         mask |= bit
-                self.grid[ny][nx] = (value & ~TILE_MASK) | ROAD_CONNECTION_TILES[mask]
+                self.grid[ny][nx] = (value & ~TILE_MASK & ~ANIMATION_BIT) | ROAD_CONNECTION_TILES[mask]
 
     @staticmethod
     def _connects_road(tile_id: int, direction: int) -> bool:
+        tile_id = ClassicCity._neutralize_road(tile_id)
         if tile_id == HORIZONTAL_RAIL_ROAD:
             return direction in (1, 4)
         if tile_id == VERTICAL_RAIL_ROAD:
@@ -1904,27 +2046,43 @@ class ClassicCity:
             return direction in (2, 8)
         if tile_id == VERTICAL_BRIDGE:
             return direction in (1, 4)
-        return ROAD_FIRST <= tile_id <= ROAD_LAST
+        return ROAD_FIRST <= tile_id < BRWH  # an open drawbridge connects to nothing
 
     def _refresh_wires(self, x: int, y: int) -> None:
         for ny in range(max(0, y - 1), min(MAP_HEIGHT, y + 2)):
             for nx in range(max(0, x - 1), min(MAP_WIDTH, x + 2)):
                 value = self.grid[ny][nx]
                 tile_id = self.tile_id(value)
-                if not self._is_wire(tile_id) or tile_id in (77, 78, 208, 209, 221, 222):
+                if not HORIZONTAL_POWER <= tile_id < 221:  # C fixSingle: LHPOWER to LVPOWER10
                     continue
                 mask = 0
                 for bit, (dx, dy) in zip((1, 2, 4, 8), ((0, -1), (1, 0), (0, 1), (-1, 0))):
                     ax, ay = nx + dx, ny + dy
                     if not self.in_bounds(ax, ay):
                         continue
-                    adjacent = self.tile_id(self.grid[ay][ax])
-                    wire_directions = {221: 0b0101, 222: 0b1010}.get(adjacent)
-                    if wire_directions is not None and wire_directions & bit:
-                        mask |= bit
-                    elif wire_directions is None and self._is_wire(adjacent):
+                    # Anything that carries power joins the line, buildings too, except the
+                    # lines that run the other way.
+                    neighbor = self.grid[ay][ax]
+                    adjacent = self._neutralize_road(self.tile_id(neighbor))
+                    crosswise = (
+                        (VPOWER, VERTICAL_ROAD_POWER, 222) if bit in (1, 4)
+                        else (HPOWER, HORIZONTAL_ROAD_POWER, 221)
+                    )
+                    if neighbor & CONDUCTIVE_BIT and adjacent not in crosswise:
                         mask |= bit
                 self.grid[ny][nx] = (value & ~TILE_MASK) | POWER_CONNECTION_TILES[mask]
+
+    def _refresh_border(self, left: int, top: int, size: int) -> None:
+        """C checkBorder: redraw the roads, rails and lines that touch a new building."""
+        for step in range(size):
+            for x, y in (
+                (left + step, top - 1), (left + step, top + size),
+                (left - 1, top + step), (left + size, top + step),
+            ):
+                if self.in_bounds(x, y):
+                    self._refresh_roads(x, y)
+                    self._refresh_rails(x, y)
+                    self._refresh_wires(x, y)
 
     def _refresh_rails(self, x: int, y: int) -> None:
         for ny in range(max(0, y - 1), min(MAP_HEIGHT, y + 2)):
@@ -1960,19 +2118,26 @@ class ClassicCity:
         """Check if tile is vegetation (trees, parks)."""
         return 21 <= tile_id <= 43
 
-    @staticmethod
-    def _is_buildable_ground(tile_id: int) -> bool:
-        """Bare ground, or something the auto-bulldozer clears (vegetation and rubble)."""
-        return tile_id == DIRT or ClassicCity._is_auto_dozable(tile_id)
+    def _clears_for_building(self, tile_id: int) -> bool:
+        """C tally: shore, vegetation, rubble, debris and plain power lines give way to a
+        building, for $1 a tile, while the auto-bulldoze option is on."""
+        return self.auto_bulldoze and (
+            WATER_HIGH_TILE >= tile_id > CHANNEL
+            or self._is_vegetation(tile_id)
+            or RUBBLE_FIRST <= tile_id < FLOOD_FIRST
+            or HORIZONTAL_POWER <= tile_id <= 220
+            or TINYEXP <= tile_id <= LASTTINYEXP + 2
+        )
 
-    @staticmethod
-    def _is_auto_dozable(tile_id: int) -> bool:
-        """C tally: vegetation, rubble and explosion debris are cleared while building, for $1 a tile.
-
-        C also lists shore edges and plain power lines; those still need the bulldozer here.
-        """
-        return (
-            ClassicCity._is_vegetation(tile_id)
+    def _is_network_ground(self, value: int) -> bool:
+        """C connectTile: where a road, rail or line can start on land. Bare ground, or what
+        the auto-bulldozer clears; a shore only when it can be bulldozed."""
+        tile_id = self.tile_id(value)
+        if tile_id == DIRT:
+            return True
+        return self.auto_bulldoze and (
+            WATER_HIGH_TILE >= tile_id > CHANNEL and bool(value & BULLDOZE_BIT)
+            or self._is_vegetation(tile_id)
             or RUBBLE_FIRST <= tile_id < FLOOD_FIRST
             or TINYEXP <= tile_id <= LASTTINYEXP + 2
         )
@@ -1980,10 +2145,6 @@ class ClassicCity:
     @staticmethod
     def _is_road(tile_id: int) -> bool:
         return ROAD_FIRST <= tile_id <= ROAD_LAST
-
-    @staticmethod
-    def _is_wire(tile_id: int) -> bool:
-        return POWER_FIRST <= tile_id <= POWER_LAST or tile_id in (77, 78, 208, 209)
 
     @staticmethod
     def _neighbors(x: int, y: int, size: int = 1) -> list[tuple[int, int]]:

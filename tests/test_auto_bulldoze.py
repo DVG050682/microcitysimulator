@@ -13,8 +13,11 @@ BUILDINGS = [
 ]
 
 
+CITY = ClassicCity.generate_new(seed=1)  # shared: every use starts from a new grid and funds
+
+
 def city_filled_with(tile: int) -> ClassicCity:
-    city = ClassicCity.generate_new(seed=1)
+    city = CITY
     city.grid = [[tile] * len(row) for row in city.grid]
     city.funds = 100_000
     return city

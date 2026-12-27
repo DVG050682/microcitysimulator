@@ -102,7 +102,7 @@ def _vote_problems(city, table: list[int]) -> None:
     vote_count = 0
     loop_count = 0
     while vote_count < 100 and loop_count < 600:
-        if city.random.randrange(300) < padded[problem]:
+        if city.get_random(300) < padded[problem]:
             votes[problem] += 1
             vote_count += 1
         problem += 1
@@ -193,7 +193,7 @@ def _do_votes(city) -> None:
     """C doVotes: 100 residents vote; each votes yes with probability score/1000."""
     city.city_yes = 0
     for _ in range(100):
-        if city.random.randrange(1000) < city.city_score:
+        if city.get_random(1000) < city.city_score:
             city.city_yes += 1
 
 

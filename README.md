@@ -1,6 +1,16 @@
 # Micropolis Python Edition
 
+Version 1.0.0.1
+
 A Python/Pygame restoration of the classic Micropolis city screen using original tile art, tool icons, and `.cty` maps. The simulation includes RCI growth, electricity, city overlays, road/rail traffic, service budgets, random disasters (fire, flood, earthquake, tornado, monster, meltdown), and the moving sprites (trains, helicopters, planes, ships, monsters, tornadoes, explosions). Scenario files (Dullsville, San Francisco, Hamburg, Bern, Tokyo, Detroit, Boston, Rio) start with their original year, funds and disaster schedule; their scripted disasters (earthquake, fire bombs, sighted monster, meltdown, flood) are simulated. Each scenario is judged after its time limit (win or lose, as in the C++ engine); city score, approval, and top problems follow the C++ evaluation. The scenario intro dialogues and game-over screen are front-end features that are not ported.
+
+Also as in the C++ engine:
+
+- New maps have rivers with a deep channel for ships, lakes, shores and woods; one in ten is an island. The start screen sets the level (easy, medium, hard), which changes the starting funds.
+- Roads and rails wear out when the road budget falls short, cars are drawn according to the traffic, and drawbridges open for ships.
+- The city sends advice (zones, roads, power, stadium, police, taxes...) and announces when it grows into a town, city, capital and so on.
+- Planes, helicopters, trains and ships can crash, the helicopter reports heavy traffic, and the original sounds are played.
+- Roads, rails, lines and buildings can be placed over vegetation, rubble and shores for $1 a tile (**Auto-Bulldoze**).
 
 ## Run
 
@@ -14,9 +24,11 @@ The game opens at the start screen. Choose **NEW GAME / NEW CITY** to generate a
 
 ## Controls
 
-- Start screen: `1` new city, `2` load saved game, `3` choose a scenario; `Esc` returns or exits.
+- Start screen: `1` new city, `2` load saved game, `3` choose a scenario, `4` change the level; `Esc` returns or exits.
 - In a city: toolbar icons or shortcuts select tools; hold and drag to lay roads, rail, wires, or bulldoze.
 - Click `SYSTEM`, `OPTIONS`, `DISASTERS`, or `WINDOWS` for their menus. `SYSTEM` includes Load/Save, Budget, and return to start.
+- `OPTIONS` turns auto-bulldoze, auto-goto (jump to where something happens), disasters and sound on or off.
+- The query tool shows the density, land value, crime, pollution and growth of a place.
 - `F2` cycles precarged cities, `F3` cycles map overlays, `F4` or **SERVICE BUDGET** opens funding, `F6` opens historical graphs, `Ctrl+S` opens Save As, `Space` pauses, `1`-`3` changes speed, and the mouse wheel zooms.
 - Drag with middle/right mouse; or hold `Shift` or `Space` while dragging with left mouse. Arrow keys pan and `Home` centers the map.
 - Load and Save use native Windows file dialogs. Save asks for filename and location; source cities in `assets/cities/` are never overwritten automatically.

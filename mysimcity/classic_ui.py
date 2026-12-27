@@ -11,12 +11,15 @@ import pygame
 import tkinter as tk
 from tkinter import filedialog
 
+from . import __version__
 from .classic_animate import animate_tiles
 from .classic_city import (
     CONDUCTIVE_BIT,
+    GAME_LEVELS,
     MAP_HEIGHT,
     MAP_WIDTH,
     POWER_BIT,
+    START_FUNDS,
     TILE_MASK,
     TOOL_SPECS,
     ZONE_BIT,
@@ -66,7 +69,9 @@ TOOL_ORDER = (
     CityTool.STADIUM, CityTool.AIRPORT,
     CityTool.SEAPORT, CityTool.NUCLEAR,
 )
-MAP_MODES = ("CITY", "ZONES", "WIRES", "POLLUTION", "LAND_VALUE", "CRIME", "POPULATION", "TERRAIN", "GROWTH", "POWER", "TRAFFIC")
+MAP_MODES = ("CITY", "ZONES", "WIRES", "POLLUTION", "LAND_VALUE", "CRIME", "POPULATION", "TERRAIN", "GROWTH", "POWER", "TRAFFIC", "FIRE_COVER", "POLICE_COVER")
+# Picture in the train sheet for each C frame; frame 5 (rail under water) is not drawn.
+TRAIN_PICTURES = {1: 0, 2: 2, 3: 3, 4: 1}
 SPRITE_DRAW_OFFSETS = {
     "train": (32, -16), "copter": (32, -16), "plane": (24, 0),
     "ship": (32, -16), "monster": (24, 0), "tornado": (24, 0),
@@ -84,7 +89,7 @@ class ToolButton:
 class ClassicGame:
     def __init__(self) -> None:
         pygame.init()
-        pygame.display.set_caption("Micropolis - Python Edition")
+        pygame.display.set_caption(f"Micropolis - Python Edition {__version__}")
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
         self.clock = pygame.time.Clock()
         self.font = pygame.font.SysFont("Tahoma", 14)
@@ -150,6 +155,11 @@ class ClassicGame:
         self.annual_budget_paused = False
         self.menu_open: str | None = None
         self.language = "English"
+        # C options. They belong to the session, so every city opened gets them.
+        self.options = {"auto_bulldoze": True, "auto_goto": True, "enable_sound": True, "enable_disasters": True}
+        self.game_level = 0
+        self.query_status: tuple[str, list[tuple[str, str]]] | None = None
+        self.sounds: dict[str, pygame.mixer.Sound | None] = {}
         self.dragging_map = False
         self.drag_position = (0, 0)
         self.painting = False
@@ -229,7 +239,7 @@ class ClassicGame:
             for rect, label, _action in self._main_menu_options():
                 self._menu_button(rect, label)
             self._text(self.menu_message, (panel.x + 42, panel.bottom - 49), self.small_font, (229, 224, 193))
-            self._text("1  NEW CITY     2  LOAD SAVED     3  SELECT SCENARIO", (panel.x + 42, panel.bottom - 25), self.small_font, (178, 200, 166))
+            self._text("1  NEW CITY     2  LOAD SAVED     3  SELECT SCENARIO     4  LEVEL", (panel.x + 42, panel.bottom - 25), self.small_font, (178, 200, 166))
         else:
             self._text("SELECT SCENARIO / PRECARGED CITY", (panel.x + 42, panel.y + 93), self.font, (218, 228, 201))
             self.scenario_rows = []
@@ -264,6 +274,7 @@ class ClassicGame:
             (pygame.Rect(left, 242, width, 66), "NEW GAME  /  NEW CITY", self._start_new_city),
             (pygame.Rect(left, 328, width, 66), "LOAD SAVED GAME", self._load_saved_game),
             (pygame.Rect(left, 414, width, 66), "SELECT SCENARIO / CITY", self._open_scenario_menu),
+            (pygame.Rect(left, 500, width, 50), f"NEW CITY LEVEL:  {GAME_LEVELS[self.game_level].upper()}  (${START_FUNDS[self.game_level]:,})", self._next_level),
         )
 
     def _menu_button(self, rect: pygame.Rect, label: str) -> None:
@@ -291,7 +302,10 @@ class ClassicGame:
         return self.scenario_thumbnails[index]
 
     def _start_new_city(self) -> None:
-        self._enter_city(ClassicCity.generate_new())
+        self._enter_city(ClassicCity.generate_new(level=self.game_level))
+
+    def _next_level(self) -> None:
+        self.game_level = (self.game_level + 1) % len(GAME_LEVELS)
 
     def _load_saved_game(self) -> None:
         self._open_load_dialog()
@@ -303,6 +317,8 @@ class ClassicGame:
 
     def _enter_city(self, city: ClassicCity) -> None:
         self.city = city
+        self._apply_options()
+        self.query_status = None
         self.screen_state = "playing"
         self.camera_x, self.camera_y = MAP_WIDTH / 2, MAP_HEIGHT / 2
         self.tile_size = max(4, min(16, min(
@@ -344,6 +360,8 @@ class ClassicGame:
                     self._load_saved_game()
                 elif event.key in (pygame.K_3, pygame.K_s):
                     self._open_scenario_menu()
+                elif event.key == pygame.K_4:
+                    self._next_level()
             elif event.key in (pygame.K_UP, pygame.K_DOWN):
                 delta = -1 if event.key == pygame.K_UP else 1
                 self.scenario_scroll = min(
@@ -423,15 +441,45 @@ class ClassicGame:
             return [("New City", "new"), ("Load City...", "load"), ("Save City", "save_quick"), ("Save City As...", "save"), ("Service Budget", "budget"), ("Return to Start", "start")]
         if menu == "OPTIONS":
             if spanish:
-                return [("Pausa / Reanudar", "pause"), ("Velocidad 1", "speed1"), ("Velocidad 2", "speed2"), ("Velocidad 3", "speed3"), ("Idioma: Español", "language")]
-            return [("Pause / Resume", "pause"), ("Speed 1", "speed1"), ("Speed 2", "speed2"), ("Speed 3", "speed3"), ("Language: English", "language")]
+                return [("Pausa / Reanudar", "pause"), ("Velocidad 1", "speed1"), ("Velocidad 2", "speed2"), ("Velocidad 3", "speed3"), *self._option_entries(), ("Idioma: Español", "language")]
+            return [("Pause / Resume", "pause"), ("Speed 1", "speed1"), ("Speed 2", "speed2"), ("Speed 3", "speed3"), *self._option_entries(), ("Language: English", "language")]
         if menu == "DISASTERS":
             if spanish:
                 return [("Monstruo", "monster"), ("Tornado", "tornado"), ("Explosión", "explosion"), ("Terremoto", "earthquake"), ("Incendio", "fire"), ("Inundación", "flood"), ("Meltdown", "meltdown")]
             return [("Monster", "monster"), ("Tornado", "tornado"), ("Explosion", "explosion"), ("Earthquake", "earthquake"), ("Fire", "fire"), ("Flood", "flood"), ("Meltdown", "meltdown")]
         if spanish:
-            return [("Historial", "history"), ("Presupuesto", "budget"), ("Centrar ciudad", "center"), ("Mapa de zonas", "zones"), ("Mapa de cables", "wires"), ("Mapa de tráfico", "traffic")]
-        return [("City Statistics / History", "history"), ("Service Budget", "budget"), ("Center City", "center"), ("Zones Overlay", "zones"), ("Wires Overlay", "wires"), ("Traffic Overlay", "traffic")]
+            return [("Historial", "history"), ("Presupuesto", "budget"), ("Centrar ciudad", "center"), ("Mapa de zonas", "zones"), ("Mapa de cables", "wires"), ("Mapa de tráfico", "traffic"), ("Cobertura de bomberos", "fire_cover"), ("Cobertura de policía", "police_cover")]
+        return [("City Statistics / History", "history"), ("Service Budget", "budget"), ("Center City", "center"), ("Zones Overlay", "zones"), ("Wires Overlay", "wires"), ("Traffic Overlay", "traffic"), ("Fire Cover Overlay", "fire_cover"), ("Police Cover Overlay", "police_cover")]
+
+    def _option_entries(self) -> list[tuple[str, str]]:
+        spanish = self.language == "Español"
+        labels = {
+            "auto_bulldoze": "Demolición automática" if spanish else "Auto-Bulldoze",
+            "auto_goto": "Ir al suceso" if spanish else "Auto-Goto",
+            "enable_disasters": "Desastres" if spanish else "Disasters",
+            "enable_sound": "Sonido" if spanish else "Sound",
+        }
+        state = ("No", "Sí") if spanish else ("Off", "On")
+        return [(f"{label}: {state[self.options[name]]}", name) for name, label in labels.items()]
+
+    def _apply_options(self) -> None:
+        for name, value in self.options.items():
+            setattr(self.city, name, value)
+
+    def _play_sounds(self) -> None:
+        """Play what the simulation asked for; the game goes on silently without an audio device."""
+        names = dict.fromkeys(self.city.pending_sounds)
+        self.city.pending_sounds.clear()
+        if not self.options["enable_sound"] or not pygame.mixer.get_init():
+            return
+        for name in names:
+            if name not in self.sounds:
+                try:
+                    self.sounds[name] = pygame.mixer.Sound(str(self.assets / "sounds" / f"{name}.mp3"))
+                except (pygame.error, OSError):
+                    self.sounds[name] = None
+            if self.sounds[name] is not None:
+                self.sounds[name].play()
 
     def _handle_top_menu_click(self, position: tuple[int, int]) -> bool:
         for label, x in (("SYSTEM", 22), ("OPTIONS", 224), ("DISASTERS", 412), ("WINDOWS", 666)):
@@ -460,13 +508,25 @@ class ClassicGame:
             self.message = self.city.pending_messages[-1]
             self.city.pending_messages.clear()
             self.message_time = 5.0
-        if self.city.focus_request is not None:
+        self._follow_focus()
+
+    def _follow_focus(self) -> None:
+        """C doAutoGoto: jump to where something happened, if the option is on."""
+        if self.city.focus_request is not None and self.options["auto_goto"]:
             self.camera_x, self.camera_y = self.city.focus_request
-            self.city.focus_request = None
+        self.city.focus_request = None
+
+    def _cause_disaster(self, start, nothing: str) -> None:
+        self.city.pending_messages.clear()
+        start()
+        if self.city.pending_messages:
+            self._show_city_message()
+        else:
+            self.message, self.message_time = nothing, 5.0
 
     def _run_menu_action(self, action: str) -> None:
         if action == "new":
-            self._enter_city(ClassicCity.generate_new())
+            self._start_new_city()
         elif action == "load":
             self._open_load_dialog()
         elif action == "save_quick":
@@ -490,8 +550,11 @@ class ClassicGame:
             self.view_mode = "ZONES"
         elif action == "wires":
             self.view_mode = "WIRES"
-        elif action == "traffic":
-            self.view_mode = "TRAFFIC"
+        elif action in ("traffic", "fire_cover", "police_cover"):
+            self.view_mode = action.upper()
+        elif action in self.options:
+            self.options[action] = not self.options[action]
+            self._apply_options()
         elif action == "language":
             self.language = "Español" if self.language == "English" else "English"
         elif action == "mode":
@@ -507,21 +570,13 @@ class ClassicGame:
             self.message = "Explosion reported."
             self.message_time = 5.0
         elif action == "earthquake":
-            self.city._make_earthquake()
-            self.message = self.city.last_message
-            self.message_time = 5.0
+            self._cause_disaster(self.city._make_earthquake, "")
         elif action == "fire":
-            self.city.make_fire()
-            self.message = self.city.last_message or "No fire could be started."
-            self.message_time = 5.0
+            self._cause_disaster(self.city.make_fire, "No fire could be started.")
         elif action == "flood":
-            self.city._make_flood()
-            self.message = self.city.last_message or "No flooding reported."
-            self.message_time = 5.0
+            self._cause_disaster(self.city._make_flood, "No flooding reported.")
         elif action == "meltdown":
-            self.city._make_meltdown()
-            self.message = self.city.last_message or "No nuclear plant found."
-            self.message_time = 5.0
+            self._cause_disaster(self.city._make_meltdown, "No nuclear plant found.")
 
     def _draw_sidebar(self) -> None:
         pygame.draw.rect(self.screen, GRAY, (0, MENU_HEIGHT, SIDEBAR_WIDTH, HEIGHT - MENU_HEIGHT))
@@ -619,6 +674,7 @@ class ClassicGame:
                         self.screen.blit(overlay, rect)
         self._draw_sprites(center_x, center_y)
         self._draw_ghost(center_x, center_y, x0, x1, y0, y1)
+        self._draw_query_panel()
         self.screen.set_clip(None)
         pygame.draw.rect(self.screen, (34, 38, 32), self.map_rect, 1)
         tile = self._mouse_tile(pygame.mouse.get_pos())
@@ -629,6 +685,20 @@ class ClassicGame:
                 (MAP_LEFT + 10, HEIGHT - 20), self.small_font, (225, 228, 210),
             )
 
+    def _draw_query_panel(self) -> None:
+        """C showZoneStatus: the ratings of the last place inspected with the query tool."""
+        if self.query_status is None or self.selected_tool != CityTool.QUERY:
+            return
+        name, ratings = self.query_status
+        panel = pygame.Rect(self.map_rect.x + 12, self.map_rect.y + 12, 214, 38 + len(ratings) * 19)
+        pygame.draw.rect(self.screen, (224, 227, 214), panel)
+        pygame.draw.rect(self.screen, (20, 49, 58), panel, 2)
+        self._text(name, (panel.x + 12, panel.y + 9), self.bold_font, INK)
+        for index, (label, value) in enumerate(ratings):
+            y = panel.y + 32 + index * 19
+            self._text(label, (panel.x + 12, y), self.small_font, (53, 65, 66))
+            self._text(value, (panel.x + 100, y), self.small_font, INK)
+
     def _draw_sprites(self, center_x: int, center_y: int) -> None:
         if self._city is None:
             return
@@ -637,7 +707,12 @@ class ClassicGame:
                 continue
             sheet, frame_width, frame_height, frame_count = self.sprite_sheets[sprite.kind]
             frame_count = min(frame_count, sheet.get_width() // frame_width)
-            frame = max(0, min(frame_count - 1, sprite.frame - 1))
+            picture = sprite.frame - 1
+            if sprite.kind == "train":
+                if sprite.frame not in TRAIN_PICTURES:
+                    continue
+                picture = TRAIN_PICTURES[sprite.frame]
+            frame = max(0, min(frame_count - 1, picture))
             source = pygame.Rect(frame * frame_width, 0, frame_width, frame_height)
             cache_key = (sprite.kind, frame, self.tile_size)
             surface = self.sprite_cache.get(cache_key)
@@ -858,8 +933,10 @@ class ClassicGame:
         self.message_time = 3.0
         if self.selected_tool == CityTool.QUERY:
             self.query_message = result.message
+            self.query_status = (result.message.split(" | ")[0], self.city.zone_status(x, y))
         if result.success and result.cost:
             self._refresh_minimap()
+        self._play_sounds()
         self._sync_power_alert()
 
     def _mouse_tile(self, position: tuple[int, int]) -> tuple[int, int] | None:
@@ -889,10 +966,12 @@ class ClassicGame:
             if self.city.pending_messages:
                 self.message = self.city.pending_messages.pop(0)
                 self.message_time = 5.0
-            if self.city.focus_request is not None:
-                # A sighting: jump the view to it so the player can see the monster or tornado.
-                self.camera_x, self.camera_y = self.city.focus_request
-                self.city.focus_request = None
+            elif self.city.minor_messages and self.message_time <= 0:
+                self.message = self.city.minor_messages[-1]
+                self.message_time = 5.0
+            self.city.minor_messages.clear()
+            self._follow_focus()
+            self._play_sounds()
             self._sync_power_alert()
             self._check_annual_budget()
             if self.budget_open:
@@ -1062,13 +1141,15 @@ class ClassicGame:
         if mode == "TERRAIN":
             return self.city.maps.value_at_world("terrain", x, y)
         if mode == "GROWTH":
-            return self.city.maps.value_at_world("growth", x, y) + 128
+            return self.city.maps.value_at_world("rate_of_growth", x, y) + 128
         layer = {
             "POLLUTION": "pollution",
             "LAND_VALUE": "land_value",
             "CRIME": "crime",
             "POPULATION": "population",
             "TRAFFIC": "traffic",
+            "FIRE_COVER": "fire_coverage",
+            "POLICE_COVER": "police_coverage",
         }[mode]
         return self.city.maps.value_at_world(layer, x, y)
 
