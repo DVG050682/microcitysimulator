@@ -329,6 +329,7 @@ class ClassicCity:
 
         self.maps = ClassicCityMaps()
         self.maps.initialize(self)
+        self._estimate_budget_census()
         self.recalculate_budget_funds()
 
     @classmethod
@@ -419,6 +420,7 @@ class ClassicCity:
         city.random.seed(seed)
         city.traffic_random_state = seed & 0xFFFFFFFF
         city.maps.initialize(city)
+        city._estimate_budget_census()
         city.recalculate_budget_funds()
         return city
 
@@ -550,6 +552,7 @@ class ClassicCity:
             self.sprites.scan_columns(self, start_x, end_x)
             self._grow_zones(start_x, end_x)
         elif phase == 9:
+            self._take_budget_census()
             if self.city_time % 4 == 0:
                 self.last_census = self._census_work.copy()
                 self._record_monthly_history()
@@ -598,9 +601,26 @@ class ClassicCity:
                     continue
                 # Zone census is taken while zones grow (classic_zones.do_zone), as in C.
 
+    def _take_budget_census(self) -> None:
+        """Keep the finished counts of this cycle: the live ones restart from zero every cycle."""
+        self._budget_census = {
+            **self._census_work,
+            "fire_stations": self.fire_station_pop,
+            "police_stations": self.police_station_pop,
+        }
+
+    def _estimate_budget_census(self) -> None:
+        """Count straight from the map, for a city whose first cycle has not run yet."""
+        self._budget_census = {
+            **self.zone_population,
+            "fire_stations": self._count_zone_centers(FIRE_STATION_TILE, FIRE_STATION_TILE),
+            "police_stations": self._count_zone_centers(POLICE_STATION_TILE, POLICE_STATION_TILE),
+        }
+
     def recalculate_budget_funds(self) -> None:
-        # C collectTax: funds come from the census counters (resPop/comPop/indPop, station pops).
-        population = self._census_work
+        # C collectTax: funds come from the census counters (resPop/comPop/indPop, station pops),
+        # as they stood at the end of the last complete count.
+        population = self._budget_census
         residential_units = population["residential"] // 8
         total_pop = residential_units + population["commercial"] + population["industrial"]
         self.budget_population_units = total_pop
@@ -621,8 +641,8 @@ class ClassicCity:
                     rail_total += 1
         self.road_total = road_total
         self.rail_total = rail_total
-        self.police_fund = self.police_station_pop * 100
-        self.fire_fund = self.fire_station_pop * 100
+        self.police_fund = population["police_stations"] * 100
+        self.fire_fund = population["fire_stations"] * 100
         road_level = (0.7, 0.9, 1.2)[self.game_level]
         tax_level = (1.4, 1.2, 0.8)[self.game_level]
         self.road_fund = int((road_total + rail_total * 2) * road_level)
@@ -630,6 +650,7 @@ class ClassicCity:
         self.last_tax_income = self.tax_fund
 
     def _collect_tax(self) -> None:
+        self._take_budget_census()
         self.recalculate_budget_funds()
         total_pop = self.budget_population_units
 

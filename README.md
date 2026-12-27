@@ -20,7 +20,7 @@ The game opens at the start screen. Choose **NEW GAME / NEW CITY** to generate a
 - `F2` cycles precarged cities, `F3` cycles map overlays, `F4` or **SERVICE BUDGET** opens funding, `F6` opens historical graphs, `Ctrl+S` opens Save As, `Space` pauses, `1`-`3` changes speed, and the mouse wheel zooms.
 - Drag with middle/right mouse; or hold `Shift` or `Space` while dragging with left mouse. Arrow keys pan and `Home` centers the map.
 - Load and Save use native Windows file dialogs. Save asks for filename and location; source cities in `assets/cities/` are never overwritten automatically.
-- Service `-` and `+` buttons adjust road, fire, and police funding in 10% increments. The budget opens automatically at January 1 and can be opened at any time.
+- In the budget panel, `-` and `+` adjust the tax rate (1% steps) and road, fire, and police funding (10% steps); the yearly result updates at once. The budget opens automatically at January 1 and can be opened at any time.
 
 The classic city model and menu live in `mysimcity/classic_city.py` and `mysimcity/classic_ui.py`. Original source notices are in `assets/licenses/`.
 

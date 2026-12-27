@@ -28,6 +28,8 @@ from .classic_evaluate import PROBLEM_NAMES
 
 WIDTH, HEIGHT = 1280, 800
 SIDEBAR_WIDTH, TOOLBAR_WIDTH, MENU_HEIGHT = 270, 100, 28
+BUDGET_PANEL = pygame.Rect(410, 190, 460, 404)
+BUDGET_DONE = pygame.Rect(758, 546, 90, 32)
 MAP_LEFT = SIDEBAR_WIDTH + TOOLBAR_WIDTH
 TILE_PIXELS = 16
 GRAY = (180, 184, 180)
@@ -902,6 +904,7 @@ class ClassicGame:
         if self.last_budget_prompt_year == self.city.year:
             return
         self.last_budget_prompt_year = self.city.year
+        self.city.recalculate_budget_funds()
         self.budget_open = True
         self.annual_budget_paused = True
         self.paused = True
@@ -971,62 +974,80 @@ class ClassicGame:
 
     def _toggle_budget(self) -> None:
         self.budget_open = not self.budget_open
+        if self.budget_open:
+            self.city.recalculate_budget_funds()
 
     def _draw_budget_modal(self) -> None:
         shade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
         shade.fill((0, 0, 0, 132))
         self.screen.blit(shade, (0, 0))
 
-        panel = pygame.Rect(410, 218, 460, 350)
+        panel = BUDGET_PANEL
         pygame.draw.rect(self.screen, GRAY, panel)
         pygame.draw.line(self.screen, LIGHT, panel.topleft, panel.topright, 3)
         pygame.draw.line(self.screen, LIGHT, panel.topleft, panel.bottomleft, 3)
         pygame.draw.line(self.screen, SHADOW, panel.bottomleft, panel.bottomright, 3)
         pygame.draw.line(self.screen, SHADOW, panel.topright, panel.bottomright, 3)
-        self._text("ANNUAL SERVICE BUDGET", (432, 235), self.bold_font, INK)
-        available = self.city.funds + self.city.tax_fund
+        left = panel.x + 22
+        self._text("ANNUAL SERVICE BUDGET", (left, panel.y + 17), self.bold_font, INK)
+        city = self.city
         self._text(
-            f"Cash ${self.city.funds:,.0f}  +  taxes ${self.city.tax_fund:,.0f}  =  ${available:,.0f}",
-            (432, 259), self.small_font, INK,
+            f"Cash ${city.funds:,.0f}  +  taxes ${city.tax_fund:,.0f}  =  ${city.funds + city.tax_fund:,.0f}",
+            (left, panel.y + 41), self.small_font, INK,
         )
 
-        services = (
-            ("road", "ROADS", self.city.road_fund),
-            ("fire", "FIRE DEPARTMENT", self.city.fire_fund),
-            ("police", "POLICE DEPARTMENT", self.city.police_fund),
-        )
-        for index, (service, label, requested) in enumerate(services):
-            y = 300 + index * 54
-            percent = getattr(self.city, f"{service}_percent")
+        rows = [("TAX RATE", f"{city.tax_rate}%  collects ${city.tax_fund:,} a year")]
+        expenses = 0
+        for service, label, requested in (
+            ("road", "ROADS", city.road_fund),
+            ("fire", "FIRE DEPARTMENT", city.fire_fund),
+            ("police", "POLICE DEPARTMENT", city.police_fund),
+        ):
+            percent = getattr(city, f"{service}_percent")
             spend = int(requested * percent)
-            self._text(label, (432, y), self.bold_font, INK)
-            self._text(f"${spend:,} of ${requested:,}  ({percent:.0%})", (432, y + 20), self.small_font, (37, 63, 83))
-            self._button(pygame.Rect(722, y - 2, 36, 34), "-", None)
-            self._button(pygame.Rect(812, y - 2, 36, 34), "+", None)
+            expenses += spend
+            rows.append((label, f"${spend:,} of ${requested:,}  ({percent:.0%})"))
+        for index, (label, detail) in enumerate(rows):
+            minus, plus = self._budget_buttons(index)
+            self._text(label, (left, minus.y + 2), self.bold_font, INK)
+            self._text(detail, (left, minus.y + 22), self.small_font, (37, 63, 83))
+            self._button(minus, "-", None)
+            self._button(plus, "+", None)
 
-        self._text("Changes take effect at the next annual budget.", (432, 474), self.small_font, INK)
-        self._button(pygame.Rect(758, 512, 90, 32), "DONE", None)
+        balance = city.tax_fund - expenses
+        self._text(
+            f"Taxes ${city.tax_fund:,}  -  expenses ${expenses:,}  =  "
+            f"{'-' if balance < 0 else '+'}${abs(balance):,} a year",
+            (left, panel.y + 292), self.bold_font, (150, 30, 30) if balance < 0 else INK,
+        )
+        self._text("Changes take effect at the next annual budget.", (left, panel.y + 318), self.small_font, INK)
+        self._button(BUDGET_DONE, "DONE", None)
+
+    @staticmethod
+    def _budget_buttons(index: int) -> tuple[pygame.Rect, pygame.Rect]:
+        """The - and + buttons of a budget row: 0 is the tax rate, then roads, fire and police."""
+        y = BUDGET_PANEL.y + 80 + index * 52
+        return pygame.Rect(722, y, 36, 34), pygame.Rect(812, y, 36, 34)
 
     def _click_budget(self, position: tuple[int, int]) -> None:
-        if pygame.Rect(758, 512, 90, 32).collidepoint(position):
+        if BUDGET_DONE.collidepoint(position):
             self.budget_open = False
             if self.annual_budget_paused:
                 self.paused = False
                 self.annual_budget_paused = False
             return
-        services = ("road", "fire", "police")
-        for index, service in enumerate(services):
-            y = 300 + index * 54
-            if pygame.Rect(722, y - 2, 36, 34).collidepoint(position):
-                value = getattr(self.city, f"{service}_percent")
-                self.city.set_service_budget(service, value - 0.1)
+        for index, service in enumerate((None, "road", "fire", "police")):
+            minus, plus = self._budget_buttons(index)
+            step = 1 if plus.collidepoint(position) else -1 if minus.collidepoint(position) else 0
+            if not step:
+                continue
+            if service is None:
+                self._change_tax(step)
+            else:
+                percent = getattr(self.city, f"{service}_percent")
+                self.city.set_service_budget(service, percent + step * 0.1)
                 self.city.recalculate_budget_funds()
-                return
-            if pygame.Rect(812, y - 2, 36, 34).collidepoint(position):
-                value = getattr(self.city, f"{service}_percent")
-                self.city.set_service_budget(service, value + 0.1)
-                self.city.recalculate_budget_funds()
-                return
+            return
 
     def _set_view(self, mode: str) -> None:
         self.view_mode = mode
